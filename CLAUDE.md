@@ -195,6 +195,15 @@ hierarchy, asset/search lists) **must** support and honour bounding args (`maxNo
   `Editor/Commands/`; PascalCase members. Each command class is self-contained — never add a central
   dispatch/registry edit for a new route. Reflection-resolved internal-API access must degrade gracefully
   with a descriptive error, never an unguarded throw.
+- **Scene objects are enumerated through `InspectionUtil.EnumerateSceneGroups` (or `SearchSceneObjects`
+  on top of it), never `Object.FindObjectsByType` or `GameObject.FindGameObjectsWithTag`**:
+  `FindObjectsByType` skips every object whose creator set `HideFlags.DontSave`, and
+  `FindGameObjectsWithTag` returns active objects only, so a route built on either reports a scene
+  without some of its objects. A route that reads scene objects returns them grouped by scene
+  (`SceneGroup.Describe`). A route that takes one GameObject by `path` or `name` returns the
+  `resolution` of `InspectionUtil.ResolveGameObject` (or of `ResolveByPath`, where the route takes
+  only a path) as `resolved`, because either can match several
+  objects; `selection/set`, which takes many paths, lists each ambiguous one under `ambiguousPaths`.
 - **JS (server)**: ESM, `unity_*` tool names, `route` strings matching the plugin's `[McpRoute]`. Keep
   `index.js` declarative — the `CallToolRequestSchema` handler is generic; don't add per-tool branches there
   (the only locally-handled, non-forwarding tools are instance management and the orchestrated

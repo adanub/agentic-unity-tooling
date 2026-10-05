@@ -19,18 +19,19 @@ namespace Adanub.UnityMcp.Editor.Commands
         private static Dictionary<string, object> BoundsObj(Bounds b) =>
             new Dictionary<string, object> { { "center", V3(b.center) }, { "size", V3(b.size) } };
 
-        [McpRoute("graphics/mesh-info", "Mesh stats. Args: assetPath (mesh asset) OR a GameObject (path/name/instanceId) with a MeshFilter/SkinnedMeshRenderer.")]
+        [McpRoute("graphics/mesh-info", "Mesh stats. Args: assetPath (mesh asset) OR a GameObject (path/name/instanceId) with a MeshFilter/SkinnedMeshRenderer; 'resolved' reports which object a path or name took.")]
         public static object MeshInfo(JObject args)
         {
             Mesh mesh = null;
             string source = null;
+            Dictionary<string, object> resolution = null;
 
             string assetPath = args.Value<string>("assetPath");
             if (!string.IsNullOrEmpty(assetPath)) { mesh = AssetDatabase.LoadAssetAtPath<Mesh>(assetPath); if (mesh != null) source = "asset:" + assetPath; }
 
             if (mesh == null)
             {
-                var go = InspectionUtil.ResolveGameObject(args);
+                var go = InspectionUtil.ResolveGameObject(args, out resolution);
                 if (go != null)
                 {
                     var mf = go.GetComponent<MeshFilter>();
@@ -43,7 +44,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 }
             }
 
-            if (mesh == null) return new { error = "No mesh found. Provide a mesh 'assetPath' or a GameObject with a MeshFilter/SkinnedMeshRenderer." };
+            if (mesh == null) return new { error = "No mesh found. Provide a mesh 'assetPath' or a GameObject with a MeshFilter/SkinnedMeshRenderer.", resolved = resolution };
 
             long tris = 0;
             for (int s = 0; s < mesh.subMeshCount; s++) tris += mesh.GetIndexCount(s) / 3;
@@ -51,6 +52,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             return new Dictionary<string, object>
             {
                 { "source", source },
+                { "resolved", resolution },
                 { "name", mesh.name },
                 { "vertices", mesh.vertexCount },
                 { "triangles", tris },
@@ -60,27 +62,29 @@ namespace Adanub.UnityMcp.Editor.Commands
             };
         }
 
-        [McpRoute("graphics/material-info", "Material details. Args: assetPath (material asset) OR a GameObject (renderer's first material).")]
+        [McpRoute("graphics/material-info", "Material details. Args: assetPath (material asset) OR a GameObject (renderer's first material); 'resolved' reports which object a path or name took.")]
         public static object MaterialInfo(JObject args)
         {
             Material mat = null;
             string source = null;
+            Dictionary<string, object> resolution = null;
 
             string assetPath = args.Value<string>("assetPath");
             if (!string.IsNullOrEmpty(assetPath)) { mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath); if (mat != null) source = "asset:" + assetPath; }
 
             if (mat == null)
             {
-                var go = InspectionUtil.ResolveGameObject(args);
+                var go = InspectionUtil.ResolveGameObject(args, out resolution);
                 var r = go != null ? go.GetComponent<Renderer>() : null;
                 if (r != null && r.sharedMaterial != null) { mat = r.sharedMaterial; source = "gameObject:" + go.name; }
             }
 
-            if (mat == null) return new { error = "No material found. Provide a material 'assetPath' or a GameObject with a Renderer." };
+            if (mat == null) return new { error = "No material found. Provide a material 'assetPath' or a GameObject with a Renderer.", resolved = resolution };
 
             return new Dictionary<string, object>
             {
                 { "source", source },
+                { "resolved", resolution },
                 { "name", mat.name },
                 { "shader", mat.shader != null ? mat.shader.name : null },
                 { "renderQueue", mat.renderQueue },
@@ -118,14 +122,14 @@ namespace Adanub.UnityMcp.Editor.Commands
             return result;
         }
 
-        [McpRoute("graphics/renderer-info", "Renderer details. Args: a GameObject (path/name/instanceId).")]
+        [McpRoute("graphics/renderer-info", "Renderer details. Args: a GameObject (path/name/instanceId); 'resolved' reports which object a path or name took.")]
         public static object RendererInfo(JObject args)
         {
-            var go = InspectionUtil.ResolveGameObject(args);
+            var go = InspectionUtil.ResolveGameObject(args, out var resolution);
             if (go == null) return new { error = "GameObject not found. Provide path, name, or instanceId." };
 
             var r = go.GetComponent<Renderer>();
-            if (r == null) return new { error = $"'{go.name}' has no Renderer." };
+            if (r == null) return new { error = $"'{go.name}' has no Renderer.", resolved = resolution };
 
             var materials = new List<object>();
             foreach (var m in r.sharedMaterials)
@@ -138,6 +142,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             return new Dictionary<string, object>
             {
                 { "gameObject", InspectionUtil.GetPath(go.transform) },
+                { "resolved", resolution },
                 { "rendererType", r.GetType().Name },
                 { "enabled", r.enabled },
                 { "materialCount", r.sharedMaterials.Length },
@@ -150,20 +155,28 @@ namespace Adanub.UnityMcp.Editor.Commands
             };
         }
 
-        [McpRoute("graphics/lighting-summary", "Scene lighting overview: ambient, fog, skybox, and light counts by type.")]
+        [McpRoute("graphics/lighting-summary", "Scene lighting overview: ambient, fog and skybox of the active scene, and light counts by type, overall and per scene.")]
         public static object LightingSummary(JObject args)
         {
-            var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            int directional = 0, point = 0, spot = 0, area = 0;
-            foreach (var l in lights)
+            var allScenes = new LightCounts();
+            var lightsByScene = new List<object>();
+            var lightsOnGameObject = new List<Light>();
+            foreach (var group in InspectionUtil.EnumerateSceneGroups())
             {
-                switch (l.type)
+                var inGroup = new LightCounts();
+                foreach (var go in group.GameObjects)
                 {
-                    case LightType.Directional: directional++; break;
-                    case LightType.Point: point++; break;
-                    case LightType.Spot: spot++; break;
-                    default: area++; break;
+                    go.GetComponents(lightsOnGameObject);
+                    foreach (var l in lightsOnGameObject)
+                    {
+                        inGroup.Add(l);
+                        allScenes.Add(l);
+                    }
                 }
+
+                var entry = group.Describe();
+                entry["lights"] = inGroup.ToDictionary();
+                lightsByScene.Add(entry);
             }
 
             var amb = RenderSettings.ambientLight;
@@ -177,16 +190,34 @@ namespace Adanub.UnityMcp.Editor.Commands
                 { "fogDensity", RenderSettings.fogDensity },
                 { "skybox", RenderSettings.skybox != null ? RenderSettings.skybox.name : null },
                 { "sun", RenderSettings.sun != null ? RenderSettings.sun.name : null },
+                { "lights", allScenes.ToDictionary() },
+                { "scenes", lightsByScene },
+            };
+        }
+
+        private sealed class LightCounts
+        {
+            private int _total, _directional, _point, _spot, _areaOrOther;
+
+            public void Add(Light light)
+            {
+                _total++;
+                switch (light.type)
                 {
-                    "lights", new Dictionary<string, object>
-                    {
-                        { "total", lights.Length },
-                        { "directional", directional },
-                        { "point", point },
-                        { "spot", spot },
-                        { "areaOrOther", area },
-                    }
-                },
+                    case LightType.Directional: _directional++; break;
+                    case LightType.Point: _point++; break;
+                    case LightType.Spot: _spot++; break;
+                    default: _areaOrOther++; break;
+                }
+            }
+
+            public Dictionary<string, object> ToDictionary() => new Dictionary<string, object>
+            {
+                { "total", _total },
+                { "directional", _directional },
+                { "point", _point },
+                { "spot", _spot },
+                { "areaOrOther", _areaOrOther },
             };
         }
     }

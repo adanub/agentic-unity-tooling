@@ -120,7 +120,7 @@ const TOOLS = [
   },
   {
     name: "unity_scene_stats",
-    description: "Scene totals: objects, renderers, lights, cameras, colliders, approx verts/tris.",
+    description: "Scene totals, overall and per scene (loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage): objects, renderers, lights, cameras, colliders, approx verts/tris.",
     inputSchema: { type: "object", properties: {} },
     route: "scene/stats",
   },
@@ -424,7 +424,7 @@ const TOOLS = [
   // ── Scene hierarchy & search ──
   {
     name: "unity_scene_hierarchy",
-    description: "GameObject tree of loaded scenes (bounded). Use parentPath to scope to a subtree.",
+    description: "GameObject tree (bounded) of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, with root objects grouped by scene (scene, scenePath, sceneKind). Use parentPath to scope to a subtree; a parentPath matching several objects is reported in 'resolved'.",
     inputSchema: {
       type: "object",
       properties: {
@@ -439,7 +439,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_by_name",
-    description: "Find GameObjects whose name matches a substring or regex.",
+    description: "Find GameObjects whose name matches a substring or regex. Results are grouped by scene (scene, scenePath, sceneKind) and each carries its hideFlags; limit bounds the total across groups. Scene objects are those of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, including objects carrying HideFlags.DontSave.",
     inputSchema: {
       type: "object",
       properties: {
@@ -453,7 +453,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_by_component",
-    description: "Find GameObjects that have a given component type.",
+    description: "Find GameObjects that have a given component type. Results are grouped by scene (scene, scenePath, sceneKind) and each carries its hideFlags; limit bounds the total across groups. Scene objects are those of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, including objects carrying HideFlags.DontSave.",
     inputSchema: {
       type: "object",
       properties: {
@@ -466,7 +466,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_by_tag",
-    description: "Find GameObjects by tag.",
+    description: "Find GameObjects by tag, inactive ones included. Results are grouped by scene (scene, scenePath, sceneKind) and each carries its hideFlags; limit bounds the total across groups. Scene objects are those of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, including objects carrying HideFlags.DontSave.",
     inputSchema: {
       type: "object",
       properties: { tag: { type: "string" }, limit: { type: "number" } },
@@ -476,7 +476,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_by_layer",
-    description: "Find GameObjects on a layer (name or index).",
+    description: "Find GameObjects on a layer (name or index). Results are grouped by scene (scene, scenePath, sceneKind) and each carries its hideFlags; limit bounds the total across groups. Scene objects are those of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, including objects carrying HideFlags.DontSave.",
     inputSchema: {
       type: "object",
       properties: { layer: { type: "string", description: "Layer name or index." }, limit: { type: "number" } },
@@ -486,7 +486,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_by_shader",
-    description: "Find renderers using a shader (name substring).",
+    description: "Find GameObjects whose renderer uses a shader (name substring). Results are grouped by scene (scene, scenePath, sceneKind) and each carries its hideFlags; limit bounds the total across groups. Scene objects are those of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, including objects carrying HideFlags.DontSave.",
     inputSchema: {
       type: "object",
       properties: { shader: { type: "string" }, limit: { type: "number" } },
@@ -509,7 +509,7 @@ const TOOLS = [
   },
   {
     name: "unity_search_missing_references",
-    description: "Find missing scripts and broken object references in loaded scenes.",
+    description: "Find missing scripts and broken object references among scene objects (loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage), grouped by scene.",
     inputSchema: { type: "object", properties: { limit: { type: "number" } } },
     route: "search/missing-references",
   },
@@ -523,7 +523,7 @@ const TOOLS = [
   },
   {
     name: "unity_selection_find_by_type",
-    description: "Find GameObjects with a component type (alias of search_by_component).",
+    description: "Find GameObjects with a component type (alias of search_by_component, same grouped result).",
     inputSchema: {
       type: "object",
       properties: { type: { type: "string" }, limit: { type: "number" } },
@@ -534,7 +534,7 @@ const TOOLS = [
   {
     name: "unity_selection_set",
     description:
-      "Set the editor selection to scene objects and/or project assets (changes editor state). Selecting an asset makes the Inspector show it, which is the usual setup step before unity_uitk_dump. Reports anything that failed to resolve, and warns when an Inspector is locked and so will not follow the selection.",
+      "Set the editor selection to scene objects and/or project assets (changes editor state). Selecting an asset makes the Inspector show it, which is the usual setup step before unity_uitk_dump. Reports anything that failed to resolve, lists under 'ambiguousPaths' each scene path that matched several objects (the first is selected), and warns when an Inspector is locked and so will not follow the selection.",
     inputSchema: {
       type: "object",
       properties: {
@@ -554,7 +554,7 @@ const TOOLS = [
   },
   {
     name: "unity_selection_focus_scene_view",
-    description: "Frame the scene-view camera on a GameObject or the current selection (changes scene-view camera).",
+    description: "Frame the scene-view camera on a GameObject or the current selection (changes scene-view camera). A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -658,12 +658,12 @@ const TOOLS = [
   // ── GameObject / component inspection ──
   {
     name: "unity_gameobject_info",
-    description: "Detail for one GameObject: transform, components, children, tag, layer. Identify by path, name, or instanceId.",
+    description: "Detail for one GameObject: transform, components, children, tag, layer. Identify by path, name, or instanceId. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Full hierarchy path, e.g. 'Canvas/Panel/Button'." },
-        name: { type: "string", description: "Name (first match)." },
+        name: { type: "string", description: "Name." },
         instanceId: { type: "number" },
       },
     },
@@ -671,7 +671,7 @@ const TOOLS = [
   },
   {
     name: "unity_component_get_properties",
-    description: "Serialized properties of a component on a GameObject. Identify the GameObject by path/name/instanceId and the component by type.",
+    description: "Serialized properties of a component on a GameObject. Identify the GameObject by path/name/instanceId and the component by type. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -685,7 +685,7 @@ const TOOLS = [
   },
   {
     name: "unity_component_get_referenceable",
-    description: "Scene objects and project assets assignable to a given type.",
+    description: "Scene objects (grouped by scene) and project assets assignable to a given type.",
     inputSchema: {
       type: "object",
       properties: {
@@ -772,7 +772,7 @@ const TOOLS = [
   // ── Graphics info (target via assetPath or a GameObject) ──
   {
     name: "unity_graphics_mesh_info",
-    description: "Mesh stats (verts/tris/submeshes/bounds). Target: mesh assetPath, or a GameObject with a MeshFilter/SkinnedMeshRenderer.",
+    description: "Mesh stats (verts/tris/submeshes/bounds). Target: mesh assetPath, or a GameObject with a MeshFilter/SkinnedMeshRenderer. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -786,7 +786,7 @@ const TOOLS = [
   },
   {
     name: "unity_graphics_material_info",
-    description: "Material details (shader, render queue, keywords). Target: material assetPath, or a GameObject's renderer.",
+    description: "Material details (shader, render queue, keywords). Target: material assetPath, or a GameObject's renderer. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -810,7 +810,7 @@ const TOOLS = [
   },
   {
     name: "unity_graphics_renderer_info",
-    description: "Renderer details (materials, bounds, sorting, shadows). Target: a GameObject.",
+    description: "Renderer details (materials, bounds, sorting, shadows). Target: a GameObject. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -823,7 +823,7 @@ const TOOLS = [
   },
   {
     name: "unity_graphics_lighting_summary",
-    description: "Scene lighting overview: ambient, fog, skybox, light counts by type.",
+    description: "Scene lighting overview: ambient, fog and skybox of the active scene, and light counts by type, overall and per scene.",
     inputSchema: { type: "object", properties: {} },
     route: "graphics/lighting-summary",
   },
@@ -831,7 +831,7 @@ const TOOLS = [
   // ── Prefab inspection ──
   {
     name: "unity_prefab_info",
-    description: "Prefab info: asset type / variant + base, or (for a scene instance) override counts. Target by assetPath (asset) or a scene GameObject.",
+    description: "Prefab info: asset type / variant + base, or (for a scene instance) override counts. Target by assetPath (asset) or a scene GameObject. A path or name matching several objects takes the first (scene groups in the order loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list, then an open prefab stage; hierarchy order within a group), and 'resolved' in the reply gives matchCount and up to five other matches.",
     inputSchema: {
       type: "object",
       properties: {

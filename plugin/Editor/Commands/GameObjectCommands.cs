@@ -7,10 +7,10 @@ namespace Adanub.UnityMcp.Editor.Commands
     /// <summary>Read a single GameObject's detail: transform, components, children, parent.</summary>
     public static class GameObjectCommands
     {
-        [McpRoute("gameobject/info", "GameObject detail. Args: one of path, name, instanceId. Returns transform, components, children, tag, layer.")]
+        [McpRoute("gameobject/info", "GameObject detail. Args: one of path, name, instanceId. Returns transform, components, children, tag, layer, and 'resolved' (which object a path or name took, matchCount, other matches).")]
         public static object Info(JObject args)
         {
-            var go = InspectionUtil.ResolveGameObject(args);
+            var go = InspectionUtil.ResolveGameObject(args, out var resolution);
             if (go == null) return new { error = "GameObject not found. Provide path, name, or instanceId." };
 
             var t = go.transform;
@@ -31,6 +31,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 { "name", go.name },
                 { "path", InspectionUtil.GetPath(t) },
                 { "instanceId", go.GetInstanceID() },
+                { "resolved", resolution },
                 { "activeSelf", go.activeSelf },
                 { "activeInHierarchy", go.activeInHierarchy },
                 { "isStatic", go.isStatic },

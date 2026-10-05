@@ -113,7 +113,17 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   `dotnet run --project tests/SnapshotReader.Tests -- <capture.snap>`.
 - **Inspect**: scene hierarchy (bounded), search by name/component/tag/layer/shader, asset search,
   missing references, selection, GameObject + component properties, prefab info/hierarchy/
-  variant overrides.
+  variant overrides. Every route that reads scene objects covers, in this order, the loaded
+  scenes (`sceneKind` `loadedScene`), DontDestroyOnLoad (`dontDestroyOnLoad`), any other loaded
+  scene the SceneManager does not list (`unlistedScene`) and an open prefab stage
+  (`prefabStage`), including objects carrying `HideFlags.DontSave` (which
+  `Object.FindObjectsByType` skips), and groups what it returns by scene: each group gives
+  `scene`, `scenePath` and `sceneKind`, and each search result its `hideFlags`. `limit` bounds
+  the total across groups, and `truncated` is true only when a further match existed. A `name`
+  or `path` argument that matches several objects takes the first in that group order, and in
+  hierarchy order within a group; the reply's `resolved` block gives `matchCount` and up to
+  five other matches (`otherMatchesTruncated` when there are more), so the call can be repeated
+  by `instanceId`. `unity_selection_set` lists such paths under `ambiguousPaths`.
 - **Assets/graphics**: asset list, script read, ScriptableObject props + type list, shader list +
   properties, mesh/material/texture/renderer info, lighting summary, texture import settings.
 - **Project config**: tags/layers, physics collision matrix, assembly definitions, sprite atlases,

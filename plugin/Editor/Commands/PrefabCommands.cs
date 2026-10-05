@@ -13,7 +13,7 @@ namespace Adanub.UnityMcp.Editor.Commands
     {
         private static GameObject LoadPrefab(string path) => AssetDatabase.LoadAssetAtPath<GameObject>(path);
 
-        [McpRoute("prefab/info", "Prefab info. Args: assetPath (a prefab asset) OR a scene GameObject (path/name/instanceId, a prefab instance).")]
+        [McpRoute("prefab/info", "Prefab info. Args: assetPath (a prefab asset) OR a scene GameObject (path/name/instanceId, a prefab instance); 'resolved' reports which object a path or name took.")]
         public static object Info(JObject args)
         {
             string assetPath = args.Value<string>("assetPath");
@@ -42,10 +42,10 @@ namespace Adanub.UnityMcp.Editor.Commands
                 };
             }
 
-            var go = InspectionUtil.ResolveGameObject(args);
+            var go = InspectionUtil.ResolveGameObject(args, out var resolution);
             if (go == null) return new { error = "Provide assetPath (prefab asset) or a scene GameObject (path/name/instanceId)." };
             if (!PrefabUtility.IsPartOfPrefabInstance(go))
-                return new { error = $"'{go.name}' is not a prefab instance.", instanceStatus = PrefabUtility.GetPrefabInstanceStatus(go).ToString() };
+                return new { error = $"'{go.name}' is not a prefab instance.", resolved = resolution, instanceStatus = PrefabUtility.GetPrefabInstanceStatus(go).ToString() };
 
             var instRoot = PrefabUtility.GetNearestPrefabInstanceRoot(go) ?? go;
             int overrides = 0, addedComps = 0, removedComps = 0, addedGOs = 0;
@@ -58,6 +58,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             {
                 { "kind", "instance" },
                 { "gameObject", InspectionUtil.GetPath(go.transform) },
+                { "resolved", resolution },
                 { "instanceStatus", PrefabUtility.GetPrefabInstanceStatus(go).ToString() },
                 { "sourcePrefab", PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go) },
                 { "isVariantSource", PrefabUtility.IsPartOfVariantPrefab(go) },

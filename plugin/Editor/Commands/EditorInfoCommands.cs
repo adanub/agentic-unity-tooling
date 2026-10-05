@@ -70,55 +70,109 @@ namespace Adanub.UnityMcp.Editor.Commands
             return new Dictionary<string, object> { { "sceneCount", SceneManager.sceneCount }, { "scenes", scenes } };
         }
 
-        [McpRoute("scene/stats", "Scene totals across loaded scenes: objects, renderers, lights, cameras, colliders, verts, tris.")]
+        [McpRoute("scene/stats", "Scene totals, overall and per scene: objects, renderers, lights, cameras, colliders, verts, tris.")]
         public static object GetSceneStats(JObject args)
         {
-            var transforms = UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var cameras = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var colliders3D = UnityEngine.Object.FindObjectsByType<Collider>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var colliders2D = UnityEngine.Object.FindObjectsByType<Collider2D>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-
-            long verts = 0, tris = 0;
-            var meshFilters = UnityEngine.Object.FindObjectsByType<MeshFilter>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            foreach (var mf in meshFilters)
-                AccumulateMesh(mf.sharedMesh, ref verts, ref tris);
-            var skinned = UnityEngine.Object.FindObjectsByType<SkinnedMeshRenderer>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            foreach (var smr in skinned)
-                AccumulateMesh(smr.sharedMesh, ref verts, ref tris);
-
-            int realtimeLights = 0, bakedLights = 0, shadowLights = 0;
-            foreach (var l in lights)
+            var allScenes = new SceneStats();
+            var statsByScene = new List<object>();
+            foreach (var group in InspectionUtil.EnumerateSceneGroups())
             {
-                if (l.lightmapBakeType == LightmapBakeType.Realtime) realtimeLights++;
-                else if (l.lightmapBakeType == LightmapBakeType.Baked) bakedLights++;
-                if (l.shadows != LightShadows.None) shadowLights++;
+                var inGroup = new SceneStats();
+                foreach (var go in group.GameObjects)
+                    inGroup.Add(go);
+                allScenes.Add(inGroup);
+
+                var entry = group.Describe();
+                inGroup.WriteTo(entry);
+                statsByScene.Add(entry);
             }
 
-            return new Dictionary<string, object>
-            {
-                { "gameObjectCount", transforms.Length },
-                { "rendererCount", renderers.Length },
-                { "lightCount", lights.Length },
-                { "realtimeLights", realtimeLights },
-                { "bakedLights", bakedLights },
-                { "shadowCastingLights", shadowLights },
-                { "cameraCount", cameras.Length },
-                { "collider3DCount", colliders3D.Length },
-                { "collider2DCount", colliders2D.Length },
-                { "approxVertices", verts },
-                { "approxTriangles", tris },
-            };
+            var result = new Dictionary<string, object>();
+            allScenes.WriteTo(result);
+            result["scenes"] = statsByScene;
+            return result;
         }
 
-        // Uses index counts per submesh (no managed triangles[] allocation).
-        private static void AccumulateMesh(Mesh mesh, ref long verts, ref long tris)
+        private sealed class SceneStats
         {
-            if (mesh == null) return;
-            verts += mesh.vertexCount;
-            for (int s = 0; s < mesh.subMeshCount; s++)
-                tris += mesh.GetIndexCount(s) / 3;
+            private static readonly List<Renderer> Renderers = new List<Renderer>();
+            private static readonly List<Light> Lights = new List<Light>();
+            private static readonly List<Camera> Cameras = new List<Camera>();
+            private static readonly List<Collider> Colliders3D = new List<Collider>();
+            private static readonly List<Collider2D> Colliders2D = new List<Collider2D>();
+            private static readonly List<MeshFilter> MeshFilters = new List<MeshFilter>();
+
+            private int _gameObjects, _renderers, _lights, _realtimeLights, _bakedLights, _shadowLights;
+            private int _cameras, _colliders3D, _colliders2D;
+            private long _vertices, _triangles;
+
+            public void Add(GameObject go)
+            {
+                _gameObjects++;
+
+                go.GetComponents(Renderers);
+                _renderers += Renderers.Count;
+                foreach (var r in Renderers)
+                    if (r is SkinnedMeshRenderer skinned) AccumulateMesh(skinned.sharedMesh);
+
+                go.GetComponents(MeshFilters);
+                foreach (var mf in MeshFilters) AccumulateMesh(mf.sharedMesh);
+
+                go.GetComponents(Lights);
+                _lights += Lights.Count;
+                foreach (var l in Lights)
+                {
+                    if (l.lightmapBakeType == LightmapBakeType.Realtime) _realtimeLights++;
+                    else if (l.lightmapBakeType == LightmapBakeType.Baked) _bakedLights++;
+                    if (l.shadows != LightShadows.None) _shadowLights++;
+                }
+
+                go.GetComponents(Cameras);
+                _cameras += Cameras.Count;
+                go.GetComponents(Colliders3D);
+                _colliders3D += Colliders3D.Count;
+                go.GetComponents(Colliders2D);
+                _colliders2D += Colliders2D.Count;
+            }
+
+            public void Add(SceneStats other)
+            {
+                _gameObjects += other._gameObjects;
+                _renderers += other._renderers;
+                _lights += other._lights;
+                _realtimeLights += other._realtimeLights;
+                _bakedLights += other._bakedLights;
+                _shadowLights += other._shadowLights;
+                _cameras += other._cameras;
+                _colliders3D += other._colliders3D;
+                _colliders2D += other._colliders2D;
+                _vertices += other._vertices;
+                _triangles += other._triangles;
+            }
+
+            public void WriteTo(Dictionary<string, object> target)
+            {
+                target["gameObjectCount"] = _gameObjects;
+                target["rendererCount"] = _renderers;
+                target["lightCount"] = _lights;
+                target["realtimeLights"] = _realtimeLights;
+                target["bakedLights"] = _bakedLights;
+                target["shadowCastingLights"] = _shadowLights;
+                target["cameraCount"] = _cameras;
+                target["collider3DCount"] = _colliders3D;
+                target["collider2DCount"] = _colliders2D;
+                target["approxVertices"] = _vertices;
+                target["approxTriangles"] = _triangles;
+            }
+
+            // Uses index counts per submesh (no managed triangles[] allocation).
+            private void AccumulateMesh(Mesh mesh)
+            {
+                if (mesh == null) return;
+                _vertices += mesh.vertexCount;
+                for (int s = 0; s < mesh.subMeshCount; s++)
+                    _triangles += mesh.GetIndexCount(s) / 3;
+            }
         }
 
         private static string ProjectPath()

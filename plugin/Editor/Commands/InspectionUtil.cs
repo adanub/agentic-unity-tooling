@@ -2,71 +2,293 @@ using System;
 using System.Collections.Generic;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
 namespace Adanub.UnityMcp.Editor.Commands
 {
+    /// <summary>One scene whose objects the scene routes report, with those objects.</summary>
+    public sealed class SceneGroup
+    {
+        public const string LoadedScene = "loadedScene";
+        public const string DontDestroyOnLoad = "dontDestroyOnLoad";
+        public const string PrefabStage = "prefabStage";
+        /// <summary>A loaded scene the SceneManager does not list and that is not DontDestroyOnLoad.</summary>
+        public const string UnlistedScene = "unlistedScene";
+
+        public readonly string Name;
+        public readonly string AssetPath;
+        public readonly string Kind;
+        public readonly List<GameObject> GameObjects = new List<GameObject>();
+
+        public SceneGroup(string name, string assetPath, string kind)
+        {
+            Name = name;
+            AssetPath = assetPath;
+            Kind = kind;
+        }
+
+        public Dictionary<string, object> Describe() => new Dictionary<string, object>
+        {
+            { "scene", Name },
+            { "scenePath", AssetPath },
+            { "sceneKind", Kind },
+        };
+
+        public List<GameObject> RootGameObjectsInSiblingOrder()
+        {
+            var roots = new List<GameObject>();
+            foreach (var go in GameObjects)
+                if (go.transform.parent == null) roots.Add(go);
+            roots.Sort((a, b) => a.transform.GetSiblingIndex().CompareTo(b.transform.GetSiblingIndex()));
+            return roots;
+        }
+    }
+
     /// <summary>
-    /// Shared helpers for the inspection routes: resolving a GameObject from request args,
-    /// building hierarchy paths, and serialising a component's properties to JSON-friendly data.
+    /// Shared helpers for the inspection routes: enumerating scene objects, resolving a GameObject
+    /// from request args, building hierarchy paths, and serialising a component's properties to
+    /// JSON-friendly data.
     /// </summary>
     public static class InspectionUtil
     {
+        /// <summary>Appends one result entry per match found on the GameObject; none when it does not match.</summary>
+        public delegate void SceneObjectMatcher(GameObject go, List<object> matches);
+
+        private const int MaximumOtherMatchesListed = 5;
+
         /// <summary>
-        /// Resolve a GameObject from args. Accepts (in priority order): instanceId, path
-        /// (e.g. "Parent/Child"), or name (first match, including inactive). Returns null if none match.
+        /// Every GameObject of the loaded scenes, of DontDestroyOnLoad, of any other loaded scene the
+        /// SceneManager does not list, and of the open prefab stage, grouped by scene in that order.
+        /// Resources.FindObjectsOfTypeAll is the enumeration because Object.FindObjectsByType skips
+        /// objects whose creator set HideFlags.DontSave. Assets, and objects of a preview scene that
+        /// is not the open prefab stage, are left out.
         /// </summary>
-        public static GameObject ResolveGameObject(JObject args)
+        public static List<SceneGroup> EnumerateSceneGroups()
         {
-            int? instanceId = args.Value<int?>("instanceId");
-            if (instanceId.HasValue)
+            var prefabStage = PrefabStageUtility.GetCurrentPrefabStage();
+            // A null value marks a scene whose objects are left out, so it is classified once.
+            var groupsByScene = new Dictionary<Scene, SceneGroup>();
+
+            var groups = new List<SceneGroup>();
+            for (int s = 0; s < SceneManager.sceneCount; s++)
             {
-                if (FindByInstanceId(instanceId.Value) is GameObject go) return go;
+                var scene = SceneManager.GetSceneAt(s);
+                var group = NewGroupForScene(scene, prefabStage, listedBySceneManager: true);
+                if (group is null || group.Kind != SceneGroup.LoadedScene || groupsByScene.ContainsKey(scene)) continue;
+                groupsByScene[scene] = group;
+                groups.Add(group);
             }
 
-            string path = args.Value<string>("path");
-            if (!string.IsNullOrEmpty(path))
+            int listedSceneCount = groups.Count;
+            SceneGroup prefabStageGroup = null;
+            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
             {
-                var byPath = FindByPath(path);
-                if (byPath != null) return byPath;
+                if (EditorUtility.IsPersistent(go)) continue;
+                var scene = go.scene;
+                if (!groupsByScene.TryGetValue(scene, out var group))
+                {
+                    group = NewGroupForScene(scene, prefabStage, listedBySceneManager: false);
+                    groupsByScene[scene] = group;
+                    if (group is null) continue;
+                    if (group.Kind == SceneGroup.PrefabStage) prefabStageGroup = group;
+                    else if (group.Kind == SceneGroup.DontDestroyOnLoad) groups.Insert(listedSceneCount, group);
+                    else groups.Add(group);
+                }
+                group?.GameObjects.Add(go);
             }
+
+            // An open stage holding no object is still listed; a stage whose scene is not loaded is not.
+            prefabStageGroup ??= prefabStage != null
+                ? NewGroupForScene(prefabStage.scene, prefabStage, listedBySceneManager: false)
+                : null;
+            if (prefabStageGroup is not null) groups.Add(prefabStageGroup);
+            return groups;
+        }
+
+        /// <summary>The group a scene's objects are reported under; null when they are left out.</summary>
+        private static SceneGroup NewGroupForScene(Scene scene, PrefabStage prefabStage, bool listedBySceneManager)
+        {
+            if (!scene.IsValid() || !scene.isLoaded) return null;
+            if (prefabStage != null && prefabStage.scene == scene)
+                return new SceneGroup(scene.name, prefabStage.assetPath, SceneGroup.PrefabStage);
+            if (EditorSceneManager.IsPreviewScene(scene)) return null;
+            if (listedBySceneManager) return new SceneGroup(scene.name, scene.path, SceneGroup.LoadedScene);
+            // A scene asset of this name is listed by the SceneManager. Unity gives the
+            // DontDestroyOnLoad scene its own name as its path; it has no asset.
+            return scene.name == "DontDestroyOnLoad"
+                ? new SceneGroup(scene.name, "", SceneGroup.DontDestroyOnLoad)
+                : new SceneGroup(scene.name, scene.path, SceneGroup.UnlistedScene);
+        }
+
+        private static bool IsListedBySceneManager(Scene scene)
+        {
+            for (int s = 0; s < SceneManager.sceneCount; s++)
+                if (SceneManager.GetSceneAt(s) == scene) return true;
+            return false;
+        }
+
+        public static Dictionary<string, object> DescribeSceneObject(GameObject go) => new Dictionary<string, object>
+        {
+            { "name", go.name },
+            { "path", GetPath(go.transform) },
+            { "instanceId", go.GetInstanceID() },
+            { "active", go.activeInHierarchy },
+            { "hideFlags", go.hideFlags.ToString() },
+        };
+
+        /// <summary>
+        /// Runs a matcher over every enumerated GameObject and returns the matches grouped by scene.
+        /// 'limit' bounds the total across groups; 'truncated' is true only when a further match existed.
+        /// </summary>
+        public static Dictionary<string, object> SearchSceneObjects(int limit, SceneObjectMatcher collectMatches)
+        {
+            var scenes = new List<object>();
+            var matches = new List<object>();
+            int total = 0;
+            bool truncated = false;
+
+            foreach (var group in EnumerateSceneGroups())
+            {
+                var results = new List<object>();
+                foreach (var go in group.GameObjects)
+                {
+                    if (truncated) break;
+                    matches.Clear();
+                    collectMatches(go, matches);
+                    foreach (var match in matches)
+                    {
+                        if (total >= limit) { truncated = true; break; }
+                        results.Add(match);
+                        total++;
+                    }
+                }
+
+                var entry = group.Describe();
+                entry["count"] = results.Count;
+                entry["results"] = results;
+                scenes.Add(entry);
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "count", total },
+                { "limit", limit },
+                { "truncated", truncated },
+                { "scenes", scenes },
+            };
+        }
+
+        /// <summary>
+        /// Resolve a GameObject from args. Accepts (in priority order): instanceId, path
+        /// (e.g. "Parent/Child"), or name (including inactive). A path or name matching several
+        /// objects takes the first in scene-group order, then in hierarchy order within the group.
+        /// Returns null if none match; otherwise 'resolution' says which object was taken and what
+        /// else matched, for the route to report.
+        /// </summary>
+        public static GameObject ResolveGameObject(JObject args, out Dictionary<string, object> resolution)
+        {
+            int? instanceId = args.Value<int?>("instanceId");
+            if (instanceId.HasValue && FindByInstanceId(instanceId.Value) is GameObject byInstanceId)
+            {
+                // A GameObject outside every scene group (a prefab asset's, or one of a preview scene
+                // that is not the open prefab stage) is described without scene fields.
+                var group = EditorUtility.IsPersistent(byInstanceId)
+                    ? null
+                    : NewGroupForScene(byInstanceId.scene, PrefabStageUtility.GetCurrentPrefabStage(),
+                        IsListedBySceneManager(byInstanceId.scene));
+                resolution = group?.Describe() ?? new Dictionary<string, object>();
+                resolution["by"] = "instanceId";
+                resolution["instanceId"] = byInstanceId.GetInstanceID();
+                resolution["matchCount"] = 1;
+                return byInstanceId;
+            }
+
+            var byPath = ResolveByPath(args.Value<string>("path"), out resolution, out _);
+            if (byPath != null) return byPath;
 
             string name = args.Value<string>("name");
             if (!string.IsNullOrEmpty(name))
-            {
-                foreach (var g in UnityEngine.Object.FindObjectsByType<GameObject>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-                    if (g.name == name) return g;
-            }
+                return ResolveFirstMatch("name", go => go.name == name, out resolution, out _);
 
             return null;
         }
 
-        /// <summary>Find a GameObject by full hierarchy path ("Root/Child/Leaf") across loaded scenes.</summary>
-        public static GameObject FindByPath(string path)
+        /// <summary>
+        /// Find a GameObject by full hierarchy path ("Root/Child/Leaf") across the scene groups,
+        /// with the same resolution report as <see cref="ResolveGameObject"/>. Pass 'groups' when
+        /// resolving several paths, so the scene objects are enumerated once.
+        /// </summary>
+        public static GameObject ResolveByPath(string path, out Dictionary<string, object> resolution,
+            out SceneGroup resolvedGroup, List<SceneGroup> groups = null)
         {
+            resolution = null;
+            resolvedGroup = null;
             if (string.IsNullOrEmpty(path)) return null;
-            string[] parts = path.Split('/');
+            // The name test only spares building a path for most objects; a name may itself hold '/'.
+            return ResolveFirstMatch("path",
+                go => path.EndsWith(go.name, StringComparison.Ordinal) && GetPath(go.transform) == path,
+                out resolution, out resolvedGroup, groups);
+        }
 
-            for (int s = 0; s < SceneManager.sceneCount; s++)
+        private static GameObject ResolveFirstMatch(string resolvedBy, Predicate<GameObject> isMatch,
+            out Dictionary<string, object> resolution, out SceneGroup resolvedGroup, List<SceneGroup> groups = null)
+        {
+            var matches = new List<(GameObject GameObject, SceneGroup Group, List<int> SiblingIndexChain)>();
+            foreach (var group in groups ?? EnumerateSceneGroups())
             {
-                var scene = SceneManager.GetSceneAt(s);
-                if (!scene.isLoaded) continue;
-                foreach (var root in scene.GetRootGameObjects())
-                {
-                    if (root.name != parts[0]) continue;
-                    var current = root.transform;
-                    bool ok = true;
-                    for (int i = 1; i < parts.Length; i++)
-                    {
-                        var child = current.Find(parts[i]);
-                        if (child == null) { ok = false; break; }
-                        current = child;
-                    }
-                    if (ok) return current.gameObject;
-                }
+                int firstMatchOfGroup = matches.Count;
+                foreach (var go in group.GameObjects)
+                    if (isMatch(go)) matches.Add((go, group, SiblingIndexChainFromRoot(go.transform)));
+                // Resources.FindObjectsOfTypeAll states no order, so "first" is made the hierarchy's.
+                matches.Sort(firstMatchOfGroup, matches.Count - firstMatchOfGroup, MatchesInHierarchyOrder);
             }
-            return null;
+
+            if (matches.Count == 0)
+            {
+                resolution = null;
+                resolvedGroup = null;
+                return null;
+            }
+
+            var first = matches[0].GameObject;
+            resolvedGroup = matches[0].Group;
+            resolution = resolvedGroup.Describe();
+            resolution["by"] = resolvedBy;
+            resolution["instanceId"] = first.GetInstanceID();
+            resolution["matchCount"] = matches.Count;
+            if (matches.Count > 1)
+            {
+                var otherMatches = new List<object>();
+                for (int i = 1; i < matches.Count && otherMatches.Count < MaximumOtherMatchesListed; i++)
+                {
+                    var other = DescribeSceneObject(matches[i].GameObject);
+                    foreach (var sceneField in matches[i].Group.Describe()) other[sceneField.Key] = sceneField.Value;
+                    otherMatches.Add(other);
+                }
+                resolution["otherMatches"] = otherMatches;
+                resolution["otherMatchesTruncated"] = matches.Count - 1 > otherMatches.Count;
+            }
+            return first;
+        }
+
+        private static readonly Comparer<(GameObject GameObject, SceneGroup Group, List<int> SiblingIndexChain)> MatchesInHierarchyOrder =
+            Comparer<(GameObject GameObject, SceneGroup Group, List<int> SiblingIndexChain)>.Create((a, b) =>
+            {
+                var chainA = a.SiblingIndexChain;
+                var chainB = b.SiblingIndexChain;
+                for (int i = 0; i < chainA.Count && i < chainB.Count; i++)
+                    if (chainA[i] != chainB[i]) return chainA[i].CompareTo(chainB[i]);
+                return chainA.Count.CompareTo(chainB.Count);
+            });
+
+        private static List<int> SiblingIndexChainFromRoot(Transform transform)
+        {
+            var chain = new List<int>();
+            for (var t = transform; t != null; t = t.parent) chain.Add(t.GetSiblingIndex());
+            chain.Reverse();
+            return chain;
         }
 
         /// <summary>Build the full hierarchy path of a transform ("Root/Child/Leaf").</summary>

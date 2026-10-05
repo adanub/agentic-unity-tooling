@@ -42,36 +42,11 @@ namespace Adanub.UnityMcp.Editor.Commands
             return new Dictionary<string, object> { { "count", list.Count }, { "selection", list } };
         }
 
-        [McpRoute("selection/find-by-type", "Find GameObjects with a component type. Args: type (required), limit (200).")]
-        public static object FindByType(JObject args)
-        {
-            string typeName = args.Value<string>("type");
-            if (string.IsNullOrEmpty(typeName)) return new { error = "Missing 'type'." };
-            int limit = args.Value<int?>("limit") ?? 200;
-
-            var results = new List<object>();
-            foreach (var go in Object.FindObjectsByType<GameObject>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-            {
-                if (results.Count >= limit) break;
-                foreach (var c in go.GetComponents<Component>())
-                {
-                    if (c != null && (c.GetType().Name == typeName || c.GetType().FullName == typeName))
-                    {
-                        results.Add(new Dictionary<string, object>
-                        {
-                            { "name", go.name },
-                            { "path", InspectionUtil.GetPath(go.transform) },
-                            { "instanceId", go.GetInstanceID() },
-                        });
-                        break;
-                    }
-                }
-            }
-            return new Dictionary<string, object> { { "count", results.Count }, { "truncated", results.Count >= limit }, { "results", results } };
-        }
+        [McpRoute("selection/find-by-type", "Find GameObjects with a component type, grouped by scene (alias of search/by-component). Args: type (required), limit (200).")]
+        public static object FindByType(JObject args) => SearchCommands.ByComponent(args);
 
         [McpRoute("selection/set",
-            "Set the editor selection to scene objects and/or project assets. Args: paths (string[] scene paths), instanceIds (int[]), assetPaths (string[] e.g. 'Assets/Foo.asset'), guids (string[]), ping (bool — also highlight the first in the Project window). Reports anything that did not resolve, and warns if an Inspector is locked.")]
+            "Set the editor selection to scene objects and/or project assets. Args: paths (string[] scene paths), instanceIds (int[]), assetPaths (string[] e.g. 'Assets/Foo.asset'), guids (string[]), ping (bool — also highlight the first in the Project window). Reports anything that did not resolve, lists each scene path that matched several objects under 'ambiguousPaths' (the first is selected), and warns if an Inspector is locked.")]
         public static object Set(JObject args)
         {
             // Guarded on ARRAY-ness, not key presence: every branch below reads `as JArray`, so a
@@ -95,14 +70,26 @@ namespace Adanub.UnityMcp.Editor.Commands
             // a silently empty selection makes whatever is inspected next look like a finding.
             var unresolved = new List<string>();
 
+            // A path matching several objects selects the first; each such path is reported with what
+            // else matched, so a wrong pick is visible instead of a silent success.
+            var ambiguousPaths = new List<object>();
             var paths = args["paths"] as JArray;
-            if (paths is not null)
+            if (paths is not null && paths.Count > 0)
+            {
+                var sceneGroups = InspectionUtil.EnumerateSceneGroups();
                 foreach (var p in paths)
                 {
-                    var go = InspectionUtil.FindByPath(p.ToString());
-                    if (go != null) objects.Add(go);
-                    else unresolved.Add($"path:{p}");
+                    var go = InspectionUtil.ResolveByPath(p.ToString(), out var resolution, out _, sceneGroups);
+                    if (go == null)
+                    {
+                        unresolved.Add($"path:{p}");
+                        continue;
+                    }
+                    objects.Add(go);
+                    if ((int)resolution["matchCount"] > 1)
+                        ambiguousPaths.Add(new Dictionary<string, object> { { "path", p.ToString() }, { "resolved", resolution } });
                 }
+            }
 
             var ids = args["instanceIds"] as JArray;
             if (ids is not null)
@@ -161,6 +148,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 { "inspectorTrackerRebuilt", trackerRebuilt },
             };
             if (unresolved.Count > 0) result["unresolved"] = unresolved.ToArray();
+            if (ambiguousPaths.Count > 0) result["ambiguousPaths"] = ambiguousPaths;
             // A locked inspector keeps showing its pinned object, so a caller that selects an asset
             // and then dumps the inspector would measure something else entirely.
             var pinned = PinnedInspectors();
@@ -198,10 +186,10 @@ namespace Adanub.UnityMcp.Editor.Commands
             return pinned.ToArray();
         }
 
-        [McpRoute("selection/focus-scene-view", "Frame the scene-view camera on a GameObject (path/name/instanceId) or the current selection.")]
+        [McpRoute("selection/focus-scene-view", "Frame the scene-view camera on a GameObject (path/name/instanceId) or the current selection; 'resolved' reports which object a path or name took.")]
         public static object FocusSceneView(JObject args)
         {
-            var go = InspectionUtil.ResolveGameObject(args);
+            var go = InspectionUtil.ResolveGameObject(args, out var resolution);
             if (go != null) Selection.activeGameObject = go;
 
             var view = SceneView.lastActiveSceneView;
@@ -211,6 +199,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             {
                 { "success", true },
                 { "framed", go != null ? go.name : (Selection.activeGameObject != null ? Selection.activeGameObject.name : "(selection)") },
+                { "resolved", resolution },
             };
         }
     }

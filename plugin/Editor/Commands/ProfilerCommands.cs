@@ -329,19 +329,45 @@ namespace Adanub.UnityMcp.Editor.Commands
             }
 
             // Scene complexity
-            var renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
-            int realtimeShadow = 0;
-            foreach (var l in lights)
-                if (l.shadows != LightShadows.None && l.lightmapBakeType == LightmapBakeType.Realtime) realtimeShadow++;
+            // The advice counts lights outside an open prefab stage: a prefab open in a stage beside
+            // its scene instance would otherwise count each of its lights twice.
+            int rendererCount = 0, lightCount = 0, realtimeShadow = 0, realtimeShadowOutsidePrefabStage = 0;
+            var complexityByScene = new List<object>();
+            var renderersOnGameObject = new List<Renderer>();
+            var lightsOnGameObject = new List<Light>();
+            foreach (var group in InspectionUtil.EnumerateSceneGroups())
+            {
+                int renderersInGroup = 0, lightsInGroup = 0, realtimeShadowInGroup = 0;
+                foreach (var go in group.GameObjects)
+                {
+                    go.GetComponents(renderersOnGameObject);
+                    renderersInGroup += renderersOnGameObject.Count;
+                    go.GetComponents(lightsOnGameObject);
+                    lightsInGroup += lightsOnGameObject.Count;
+                    foreach (var l in lightsOnGameObject)
+                        if (l.shadows != LightShadows.None && l.lightmapBakeType == LightmapBakeType.Realtime) realtimeShadowInGroup++;
+                }
+
+                var entry = group.Describe();
+                entry["rendererCount"] = renderersInGroup;
+                entry["lightCount"] = lightsInGroup;
+                entry["realtimeShadowLights"] = realtimeShadowInGroup;
+                complexityByScene.Add(entry);
+
+                rendererCount += renderersInGroup;
+                lightCount += lightsInGroup;
+                realtimeShadow += realtimeShadowInGroup;
+                if (group.Kind != SceneGroup.PrefabStage) realtimeShadowOutsidePrefabStage += realtimeShadowInGroup;
+            }
             result["sceneComplexity"] = new Dictionary<string, object>
             {
-                { "rendererCount", renderers.Length },
-                { "lightCount", lights.Length },
+                { "rendererCount", rendererCount },
+                { "lightCount", lightCount },
                 { "realtimeShadowLights", realtimeShadow },
+                { "scenes", complexityByScene },
             };
-            if (realtimeShadow > 2)
-                suggestions.Add($"{realtimeShadow} realtime shadow-casting lights. Bake shadows or limit realtime shadow lights.");
+            if (realtimeShadowOutsidePrefabStage > 2)
+                suggestions.Add($"{realtimeShadowOutsidePrefabStage} realtime shadow-casting lights. Bake shadows or limit realtime shadow lights.");
 
             result["suggestions"] = suggestions;
             return result;

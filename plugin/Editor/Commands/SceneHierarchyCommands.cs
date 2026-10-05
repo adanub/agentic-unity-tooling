@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace Adanub.UnityMcp.Editor.Commands
 {
@@ -11,7 +10,7 @@ namespace Adanub.UnityMcp.Editor.Commands
     /// </summary>
     public static class SceneHierarchyCommands
     {
-        [McpRoute("scene/hierarchy", "GameObject tree of loaded scenes. Args: maxDepth (8), maxNodes (2000), parentPath (subtree), includeComponents (false), includeInactive (true).")]
+        [McpRoute("scene/hierarchy", "GameObject tree of the loaded scenes, DontDestroyOnLoad, any other loaded scene the SceneManager does not list and an open prefab stage, grouped by scene. Args: maxDepth (8), maxNodes (2000), parentPath (subtree), includeComponents (false), includeInactive (true).")]
         public static object Hierarchy(JObject args)
         {
             int maxDepth = args.Value<int?>("maxDepth") ?? 8;
@@ -21,35 +20,40 @@ namespace Adanub.UnityMcp.Editor.Commands
             bool includeInactive = args.Value<bool?>("includeInactive") ?? true;
 
             var budget = new Budget { Remaining = maxNodes };
-            var roots = new List<object>();
+            var scenes = new List<object>();
+            var result = new Dictionary<string, object>();
 
             if (!string.IsNullOrEmpty(parentPath))
             {
-                var go = InspectionUtil.FindByPath(parentPath);
+                var go = InspectionUtil.ResolveByPath(parentPath, out var resolution, out var group);
                 if (go == null) return new { error = $"GameObject not found at path '{parentPath}'." };
-                roots.Add(BuildNode(go.transform, 0, maxDepth, includeComponents, includeInactive, budget));
+                result["resolved"] = resolution;
+                var entry = group.Describe();
+                entry["roots"] = new List<object> { BuildNode(go.transform, 0, maxDepth, includeComponents, includeInactive, budget) };
+                scenes.Add(entry);
             }
             else
             {
-                for (int s = 0; s < SceneManager.sceneCount && budget.Remaining > 0; s++)
+                foreach (var group in InspectionUtil.EnumerateSceneGroups())
                 {
-                    var scene = SceneManager.GetSceneAt(s);
-                    if (!scene.isLoaded) continue;
-                    foreach (var root in scene.GetRootGameObjects())
+                    var roots = new List<object>();
+                    foreach (var root in group.RootGameObjectsInSiblingOrder())
                     {
-                        if (budget.Remaining <= 0) break;
                         if (!includeInactive && !root.activeInHierarchy) continue;
+                        if (budget.Remaining <= 0) { budget.Truncated = true; break; }
                         roots.Add(BuildNode(root.transform, 0, maxDepth, includeComponents, includeInactive, budget));
                     }
+
+                    var entry = group.Describe();
+                    entry["roots"] = roots;
+                    scenes.Add(entry);
                 }
             }
 
-            return new Dictionary<string, object>
-            {
-                { "nodeCount", maxNodes - budget.Remaining },
-                { "truncated", budget.Truncated },
-                { "roots", roots },
-            };
+            result["nodeCount"] = maxNodes - budget.Remaining;
+            result["truncated"] = budget.Truncated;
+            result["scenes"] = scenes;
+            return result;
         }
 
         private class Budget
