@@ -133,7 +133,8 @@ namespace Adanub.UnityMcp.Editor.Commands
 
         [McpRoute("editor/menu-item",
             "Execute an editor menu item by its menu path (e.g. 'Assets/Reimport All', 'Window/Analysis/Profiler'). Args: path " +
-            "(required). Returns whether the editor found and ran it. An item that opens a dialog leaves the dialog for the user.")]
+            "(required). Returns whether the editor found and ran it. An item that opens a modal dialog answers as soon as the dialog " +
+            "opens, saying that a dialog holds the main thread, and finishes once dialog/press answers the dialog.")]
         public static object MenuItem(JObject args)
         {
             string path = args.Value<string>("path");

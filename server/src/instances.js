@@ -161,6 +161,11 @@ function isTransientError(err) {
   );
 }
 
+function wasRefused(err) {
+  const code = err?.cause?.code || err?.code || "";
+  return code === "ECONNREFUSED" || (err?.message || "").includes("ECONNREFUSED");
+}
+
 /**
  * Execute a bridge route with resolution and retry unified in one loop.
  *
@@ -170,12 +175,17 @@ function isTransientError(err) {
  * opts.pinnedPath — pin the target to a project identity across a multi-call chain
  *   (compile request→status), so related calls can never split across editors mid-reload.
  *
+ * opts.sentOnce — the route is not safe to run twice (a gesture, a dialog press): it is sent
+ *   again only after the connection was refused, which shows the bridge never received it.
+ *   A connection dropped after it was made (the bridge stopping for an assembly reload while the
+ *   route ran) ends the call with an error saying it may have run.
+ *
  * Returns { result, port, projectPath }. Throws InstanceSelectionRequired when several
  * live editors need disambiguating, immediately (live editors — nothing to wait for).
- * Note retried calls re-execute on the bridge — all routes are idempotent or harmlessly
- * re-runnable (compile/request just re-triggers a refresh).
+ * Every other route is idempotent or harmlessly re-runnable (compile/request just
+ * re-triggers a refresh), because a call sent again runs again on the bridge.
  */
-export async function callUnity(route, args, { explicitPort, pinnedPath } = {}) {
+export async function callUnity(route, args, { explicitPort, pinnedPath, sentOnce } = {}) {
   loadSelection();
   const selectionBacked = !explicitPort;
   const hadSelection = !!(_selection && _selection.port);
@@ -240,6 +250,12 @@ export async function callUnity(route, args, { explicitPort, pinnedPath } = {}) 
         return { result, port, projectPath: identity };
       } catch (err) {
         if (!isTransientError(err)) throw err;
+        if (sentOnce && !wasRefused(err))
+          throw new Error(
+            `The connection to the Unity editor dropped while it ran ${route} (an assembly reload, most often), so it was ` +
+              `not sent again: it may have run. Read the editor's state before sending it again.`,
+            { cause: err }
+          );
       }
     }
 

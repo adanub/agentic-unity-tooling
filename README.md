@@ -4,7 +4,8 @@ An MCP toolset for **observing and inspecting** a running Unity Editor from an A
 console logs, compilation errors, profiler/memory data, memory snapshots and their differences, and
 scene/asset/prefab/project state — plus a few deliberate write paths, chiefly **triggering an asset
 refresh + script compile**, so an agent that edits scripts on disk gets compiler feedback without a
-human having to focus the editor.
+human having to focus the editor, and, on macOS, **real GUI gestures**: answering the editor's
+modal dialogs, and clicking, dragging and typing in its windows.
 Read-focused by design (not an "AI builds your scene" tool). Project-agnostic and reusable.
 
 Designed to be automatically setup by Claude Code with minimal user intervention needed.
@@ -86,8 +87,35 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   polling, and rides out a domain reload; a play entry is refused at once while scripts have compile
   errors, reported as `ended: "edit"` as soon as the editor returns to edit mode, and otherwise
   reported unsettled after one 25 s wait when no transition started), `unity_scene_open` (refused while a loaded scene has unsaved changes it would
-  discard; never saves or discards for the user) and `unity_editor_menu_item` (a menu path; a
-  dialog it opens is left for the user). All but the two reads are `mutates: true`.
+  discard; never saves or discards for the user) and `unity_editor_menu_item` (a menu path; an
+  item that opens a modal dialog answers as soon as the dialog opens, and `unity_dialog_press`
+  answers the dialog), and `unity_row_location` (macOS only: reveals a Hierarchy row or a Project
+  window item and returns where it is on screen, read from Unity's own conversion of the window's GUI
+  coordinates while the window draws the row; refused unless the editor is the active application,
+  because the window of an editor in the background is not drawn, and a gesture aimed at the
+  row needs the editor in front). All but the two reads are `mutates: true`, and on macOS every `mutates: true`
+  tool lists after its result the modal dialogs that opened or closed while it ran.
+- **Dialogs and gestures (macOS only)**: `unity_dialog_list` lists the editor's open modal dialogs
+  (`EditorUtility.DisplayDialog` and the like), each with its title, message and buttons, and answers
+  while a dialog holds the editor's main thread, when every route that needs that thread answers only
+  that a dialog holds it; `unity_dialog_press` presses one of a dialog's buttons by its label. `unity_click`,
+  `unity_drag` and `unity_key_press` click, drag and press keys in the editor's windows, aimed at a
+  screen point or at a Hierarchy row or Project window item that `unity_row_location` reveals and
+  locates; text is typed with the keys of the current keyboard layout, and a character no single key
+  types there is refused. Every click, drag and key press is posted as an event into Unity's own event
+  queue from inside its process (`[NSApp postEvent:atStart:]`), so the window does all a person's
+  gesture does (a drag reparents in the Hierarchy, moves an asset into a folder, makes a prefab of a
+  dropped object) and the person's pointer never moves; each tool answers once the editor has
+  handled its last event, or once a dialog opens. One gesture, dialog press or row reveal runs at a
+  time, and a call made while another runs is refused; a click, drag, key press or dialog press is not
+  sent again after the connection drops mid-call, since it may have run, while a row reveal, which
+  changes nothing when run twice, is. All but `unity_dialog_list` are refused unless the
+  editor is the active application, because posted events do nothing while another application is
+  in front, and the bridge never brings it forward. The interop they rest on is
+  `plugin/Editor/MacOS/` (`CLAUDE.md` "macOS interop"): among it a run loop source through which a
+  request-thread route reads AppKit on the main thread while a dialog's loop holds that thread, and
+  every callback it hands native code is removed before each assembly reload, after which it would
+  name code of the unloaded domain.
 - **Compile**: `unity_compile_request` triggers `AssetDatabase.Refresh()` so the editor picks up
   script edits made on disk — deferred onto `EditorApplication.update` (NOT `delayCall`, which an
   unfocused editor can defer indefinitely), so it works with the editor in the background.
@@ -203,8 +231,11 @@ failing in unexpected ways.
 Scene/asset mutation tools. I currently intend to keep this repo for providing Unity observability
 features that Claude Code either doesn't have clean access to, or a more efficient way of accessing
 info it already can through generic bash and grep commands. The compile trigger
-(`unity_compile_request`) is the one deliberate exception — it closes the edit → compile → errors
-feedback loop for an agent that edits scripts on disk, which is observability's missing half.
+(`unity_compile_request`) is a deliberate exception — it closes the edit → compile → errors
+feedback loop for an agent that edits scripts on disk, which is observability's missing half. The
+gesture tools are the other: they change a scene or an asset only as the same click, drag or key
+press by a person would, and only through that gesture, never through an internal Unity call made in
+its place.
 
 The **frame debugger** was out of scope until per-draw *batch-break reasons* were needed — the one
 thing RenderDoc (https://renderdoc.org/, https://github.com/EdenLabs/agentic-renderdoc) cannot

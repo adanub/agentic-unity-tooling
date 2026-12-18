@@ -21,6 +21,24 @@ import {
   InstanceSelectionRequired,
 } from "./instances.js";
 
+// The sentences the gesture, dialog press and row reveal tools share.
+const REFUSED_WHILE_ANOTHER_GESTURE_RUNS =
+  "Refused while another gesture, dialog press or row reveal runs in the editor: send them one after another.";
+const NOT_SENT_AGAIN =
+  "Not sent again when the connection drops mid-call (an assembly reload it caused): the error says it may have run, so " +
+  "read the editor's state before sending it again.";
+const STOPPED_MOUSE_GESTURE_RELEASE =
+  "A gesture that stops after its button went down (a step not handled in time, or a dialog opening) posts a button " +
+  "release where it went down, so the editor is not left holding it: for a click that completes the click, and for a " +
+  "drag it drops onto the start, or clicks there before the drag has begun. The answer's releaseHandled, present only then, says whether the " +
+  "editor handled that release, and postedEventsMayStillAct that events it has not handled stay queued and may still " +
+  "take effect.";
+const STOPPED_KEY_PRESS_RELEASE =
+  "A press that stops after a key went down (a step not handled in time, or a dialog opening, as Command+Delete's " +
+  "confirmation does) posts the ups of the key and modifiers it left down: the answer's releasedAfterStop, present only then, names them, " +
+  "releasesHandled says whether the editor handled them, and postedEventsMayStillAct that events it has not handled " +
+  "stay queued and may still take effect.";
+
 // ─── Forwarding tools (each maps to a bridge route) ───
 // Grows by appending entries — no dispatch logic to edit.
 const TOOLS = [
@@ -323,7 +341,8 @@ const TOOLS = [
     name: "unity_editor_menu_item",
     description:
       "Execute an editor menu item by menu path (e.g. 'Assets/Reimport All'). Returns whether the editor found and ran it. " +
-      "An item that opens a dialog leaves the dialog for the user.",
+      "An item that opens a modal dialog answers as soon as the dialog opens, saying that a dialog holds the editor's main " +
+      "thread, and lists the dialog after its result; unity_dialog_press answers it, and the item's work then finishes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -333,6 +352,190 @@ const TOOLS = [
     },
     route: "editor/menu-item",
     mutates: true,
+  },
+
+  // ── Modal dialogs (macOS only) ──
+  {
+    name: "unity_dialog_list",
+    description:
+      "List the editor's open modal dialogs (EditorUtility.DisplayDialog and the like), each with its title, its message " +
+      "and its buttons with their labels and whether each is enabled, and whether the editor is the active application. " +
+      "Answers while a dialog holds the editor's main thread, when every tool that needs that thread answers only that a dialog holds it. " +
+      "macOS only.",
+    inputSchema: { type: "object", properties: {} },
+    route: "dialog/list",
+  },
+  {
+    name: "unity_dialog_press",
+    description:
+      "Press a button of an open modal dialog, found by the dialog's title and the button's label as unity_dialog_list " +
+      "gives them, with a left click at the button's centre posted into the editor's own event queue, so the button does " +
+      "all a person's click does and the person's pointer does not move. Refused, pressing nothing, when no open dialog or " +
+      "more than one has the title, when no button of it or more than one has the label, when the button is disabled, and " +
+      "when the editor is not the active application (bring it to the front first); each refusal lists what there is. " +
+      "Answers once the dialog's window has left the screen, with whether it closed. " +
+      REFUSED_WHILE_ANOTHER_GESTURE_RUNS + " " + NOT_SENT_AGAIN + " macOS only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "The dialog's title, as unity_dialog_list gives it." },
+        button: { type: "string", description: "The label of the button to press, as unity_dialog_list gives it." },
+      },
+      required: ["title", "button"],
+    },
+    route: "dialog/press",
+    mutates: true,
+    sentOnce: true,
+    budgetMs: 60000,
+  },
+
+  // ── Window rows (macOS only) ──
+  {
+    name: "unity_row_location",
+    description:
+      "Reveal a Hierarchy row or a Project window item (expanding its parents and scrolling it into view as Unity's own " +
+      "framing does, without pinging or selecting it) and return where it is on screen: its rectangle and centre in points " +
+      "from the top left of the main display, the frame CGWindowListCopyWindowInfo and screencapture use, read from " +
+      "Unity's own conversion of the window's GUI coordinates while it draws the row. For a tree row the rectangle starts " +
+      "after the row's indent, where its icon and name are; for an asset pane item it is the item's whole cell, which holds its icon and its name. " +
+      "Revealing an item in the asset pane shows its folder there and clears the window's search. Refused when the editor " +
+      "is not the active application (bring it to the front first: the place is read while the window draws the row, and a " +
+      "gesture aimed at it needs the editor in front), and when the " +
+      "window is not open or not the visible tab of its dock area. " + REFUSED_WHILE_ANOTHER_GESTURE_RUNS + " Sent again " +
+      "when the connection drops mid-call, since revealing a row twice changes nothing. macOS only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hierarchyPath: { type: "string", description: "An object's path in a loaded scene, as unity_scene_hierarchy gives it ('Root/Child')." },
+        assetPath: { type: "string", description: "A Project window item's asset path ('Assets/Folder/Asset.prefab')." },
+        projectArea: {
+          type: "string",
+          enum: ["folderTree", "assetPane"],
+          description: "For a folder in the Project window's two-column layout, which is in both: its folder tree row or its asset pane item.",
+        },
+      },
+    },
+    route: "window/row-location",
+    mutates: true,
+    budgetMs: 60000,
+  },
+  {
+    name: "unity_click",
+    description:
+      "Click the left mouse button at a screen point, or at the centre of a Hierarchy row or Project window item, with mouse " +
+      "events posted into the editor's own event queue, so the window does all a person's click does and the person's " +
+      "pointer does not move. A point is in points from the top left of the main display, the frame unity_row_location " +
+      "answers in; a row is revealed and located as unity_row_location does. The click goes to the editor's window at the " +
+      "point, and is refused when another application's window, or none, is there. Answers once the editor has handled the " +
+      "button release, or once a modal dialog opens, which is then listed after the result. Refused when the editor is not " +
+      "the active application (bring it to the front first: posted events then do nothing) and while a modal dialog is open " +
+      "(answer it with unity_dialog_press). " + REFUSED_WHILE_ANOTHER_GESTURE_RUNS + " " + STOPPED_MOUSE_GESTURE_RELEASE + " " +
+      NOT_SENT_AGAIN + " macOS only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number", description: "The point's distance from the left of the main display, in points; with y." },
+        y: { type: "number", description: "The point's distance from the top of the main display, in points; with x." },
+        hierarchyPath: { type: "string", description: "Or: an object's path in a loaded scene, as unity_scene_hierarchy gives it ('Root/Child')." },
+        assetPath: { type: "string", description: "Or: a Project window item's asset path ('Assets/Folder/Asset.prefab')." },
+        projectArea: {
+          type: "string",
+          enum: ["folderTree", "assetPane"],
+          description: "With assetPath, for a folder in the Project window's two-column layout, which is in both: its folder tree row or its asset pane item.",
+        },
+      },
+    },
+    route: "gesture/click",
+    mutates: true,
+    sentOnce: true,
+    budgetMs: 60000,
+  },
+  {
+    name: "unity_drag",
+    description:
+      "Drag with the left mouse button from a screen point or row to a screen point or row, with mouse events posted into " +
+      "the editor's own event queue, each once the editor has handled the one before it: the button goes down at the start, " +
+      "the pointer moves 8 points towards the end (Unity starts a drag past 6), then to the end, and the button is released " +
+      "there. The windows do all a person's drag does (reparenting in the Hierarchy, moving an asset into a folder, making a " +
+      "prefab of a dropped object) and the person's pointer does not move. Points and rows are given as for unity_click; a " +
+      "row end is aimed at by toPlacement. Both rows are revealed and located in one draw, and the drag is refused when one " +
+      "window cannot show both at once. Every event goes to the editor's window at the start, as a drag's events go to the " +
+      "window the button went down in. Answers once the editor has handled the button release, or once a modal dialog " +
+      "opens (such as Unity refusing to restructure a prefab instance), which is then listed after the result. Refused when " +
+      "the editor is not the active application and while a modal dialog is open. " + REFUSED_WHILE_ANOTHER_GESTURE_RUNS + " " +
+      STOPPED_MOUSE_GESTURE_RELEASE + " " + NOT_SENT_AGAIN + " macOS only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fromX: { type: "number", description: "The start's distance from the left of the main display, in points; with fromY." },
+        fromY: { type: "number", description: "The start's distance from the top of the main display, in points; with fromX." },
+        fromHierarchyPath: { type: "string", description: "Or: the start as an object's path in a loaded scene." },
+        fromAssetPath: { type: "string", description: "Or: the start as a Project window item's asset path." },
+        fromProjectArea: { type: "string", enum: ["folderTree", "assetPane"], description: "With fromAssetPath, for a folder in the two-column layout." },
+        toX: { type: "number", description: "The end's distance from the left of the main display, in points; with toY." },
+        toY: { type: "number", description: "The end's distance from the top of the main display, in points; with toX." },
+        toHierarchyPath: { type: "string", description: "Or: the end as an object's path in a loaded scene." },
+        toAssetPath: { type: "string", description: "Or: the end as a Project window item's asset path." },
+        toProjectArea: { type: "string", enum: ["folderTree", "assetPane"], description: "With toAssetPath, for a folder in the two-column layout." },
+        toPlacement: {
+          type: "string",
+          enum: ["onto", "above", "below"],
+          description:
+            "For a row end: 'onto' (default) aims at its centre; 'above' and 'below' aim 2 points inside its top or bottom " +
+            "edge, within the 4-point band in which Unity's tree views drop between rows. An asset pane item takes 'onto' only.",
+        },
+      },
+    },
+    route: "gesture/drag",
+    mutates: true,
+    sentOnce: true,
+    budgetMs: 60000,
+  },
+  {
+    name: "unity_key_press",
+    description:
+      "Press keys on the editor's focused control, with key events posted into the editor's own event queue, so the " +
+      "control does all a person's key press does (Return on a selected Hierarchy row or Project window item starts its " +
+      "rename; typed text then Return renames it; Escape cancels; Command+D duplicates). Each key goes down, then up, each " +
+      "once the editor has handled the event before it, and the next key waits until two editor updates have run, by which " +
+      "the window has drawn what the key changed. A text is typed one character at a time, each with the key, and the Shift " +
+      "or Option, that types it on the current keyboard layout; a character no single key types there (a dead-key or " +
+      "non-keyboard character) is refused, naming it, with nothing posted. Answers once the last key is handled, or once a " +
+      "modal dialog opens, which is then listed after the result. Refused when the editor is not the active application " +
+      "(bring it to the front first), while a modal dialog is open (answer it with unity_dialog_press), and when no editor " +
+      "window has keyboard focus. Keys left when the call's 60 s runs out are not posted. " +
+      REFUSED_WHILE_ANOTHER_GESTURE_RUNS + " " + STOPPED_KEY_PRESS_RELEASE + " " + NOT_SENT_AGAIN + " macOS only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keys: {
+          type: "array",
+          description: "The presses, in order: each { key, modifiers } or { text }.",
+          items: {
+            type: "object",
+            properties: {
+              key: {
+                type: "string",
+                description:
+                  "Return, Escape, Tab, Space, Delete, ForwardDelete, Left, Right, Up, Down, Home, End, PageUp, PageDown, F1 to " +
+                  "F12, or a letter A to Z or digit 0 to 9 (the key that types it on the current layout).",
+              },
+              modifiers: {
+                type: "array",
+                items: { type: "string", enum: ["command", "shift", "option", "control"] },
+                description: "With key: the modifier keys held down around it.",
+              },
+              text: { type: "string", description: "Or: text typed one character at a time." },
+            },
+          },
+        },
+      },
+      required: ["keys"],
+    },
+    route: "gesture/keys",
+    mutates: true,
+    sentOnce: true,
+    budgetMs: 60000,
   },
 
   // ── Memory (asset) ──
@@ -1150,10 +1353,10 @@ function snapshotName() {
   return `snapshot_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
 }
 
-async function waitForSnapshot(path, opts) {
+async function waitForSnapshot(path, opts, dialogEvents) {
   let last;
   for (let i = 0; i < SNAPSHOT_MAX_POLLS; i++) {
-    ({ result: last } = await callUnity("memory/snapshot-status", { path, waitMs: 25000 }, opts));
+    ({ result: last } = await callUnityListingDialogs("memory/snapshot-status", { path, waitMs: 25000 }, opts, dialogEvents));
     if (last && (last.finished || last.error)) return last;
   }
   return { ...(last || {}), note: "The capture did not report finished within the poll budget; poll unity_memory_snapshot_status with this path." };
@@ -1166,11 +1369,11 @@ async function waitForSnapshot(path, opts) {
 // completes cannot hang the call.
 const PLAYMODE_MAX_WAITS = 4;
 
-async function waitForPlayMode(target, editEntries, opts) {
+async function waitForPlayMode(target, editEntries, opts, dialogEvents) {
   let last;
   for (let i = 0; i < PLAYMODE_MAX_WAITS; i++) {
-    ({ result: last } = await callUnity("editor/playmode-wait", { target, editEntries, waitMs: 25000 }, opts));
-    if (!last || last.settled || last.error || last.ended || last.state !== "transitioning") return last;
+    ({ result: last } = await callUnityListingDialogs("editor/playmode-wait", { target, editEntries, waitMs: 25000 }, opts, dialogEvents));
+    if (!last || last.settled || last.error || last.ended || last.dialogHoldsMainThread || last.state !== "transitioning") return last;
   }
   return { ...(last || {}), note: "The play-mode transition did not complete within the wait budget." };
 }
@@ -1212,6 +1415,52 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 const text = (s) => ({ content: [{ type: "text", text: s }] });
 const errorText = (s) => ({ content: [{ type: "text", text: s }], isError: true });
 
+// The modal dialogs that opened or closed while one call of a tool marked `mutates: true` ran. The
+// call's first request asks the bridge to list the events after the last one it recorded as the
+// request arrived; every later request of the call names that same number, so the last answer lists
+// the whole call's events, across a domain reload.
+class DialogEventsOfOneCall {
+  #afterSequence = null;
+  #latestListing = null;
+
+  requestMember() {
+    return this.#afterSequence === null ? { listDialogEvents: true } : { dialogEventsAfterSequence: this.#afterSequence };
+  }
+
+  // The bridge answers a request that asked with { result, dialogEvents }, and a request it refused
+  // before reading the member (a body that is not JSON) with the refusal alone.
+  takeResult(answer) {
+    if (!answer || typeof answer !== "object" || !("dialogEvents" in answer)) return answer;
+    this.#afterSequence ??= answer.dialogEvents.afterSequence;
+    this.#latestListing = answer.dialogEvents;
+    return answer.result;
+  }
+
+  // No block is added when no dialog opened or closed, so a result with no such block is one during
+  // which none did.
+  appendBlockTo(reply) {
+    const listing = this.#latestListing;
+    if (!listing) return reply;
+    let blockText;
+    if (listing.events === null)
+      blockText = `The dialogs that opened or closed while this ran could not be read (${listing.notReadBecause}).`;
+    else if (listing.events.length === 0 && !listing.eventsDropped) return reply;
+    else {
+      blockText =
+        "Dialogs that opened or closed while this ran, in order (stillOpen marks one still open when this answered; " +
+        `answer it with unity_dialog_press): ${JSON.stringify(listing.events)}`;
+      if (listing.eventsDropped)
+        blockText += "\nThe bridge's record no longer held the earliest of them, so the list starts later than the call.";
+    }
+    return { ...reply, content: [...reply.content, { type: "text", text: blockText }] };
+  }
+}
+
+async function callUnityListingDialogs(route, args, routing, dialogEvents) {
+  const answer = await callUnity(route, { ...args, ...dialogEvents.requestMember() }, routing);
+  return { ...answer, result: dialogEvents.takeResult(answer.result) };
+}
+
 // Single owner of the callUnity failure → MCP response mapping, shared by every call site.
 const toolFailureText = (err) =>
   err instanceof InstanceSelectionRequired
@@ -1237,11 +1486,11 @@ async function resolveRouting(explicitPort, project) {
 // Poll compile/status until it reports phase=finished. callUnity rides out the domain-reload
 // bridge drop (re-resolving the moved port); this loop additionally re-polls past the empty/non-finished
 // responses the bridge can return mid-reload, so a single unity_compile call resolves to the result.
-async function waitForCompile(opts, count) {
+async function waitForCompile(opts, count, dialogEvents) {
   let last;
   for (let i = 0; i < COMPILE_MAX_POLLS; i++) {
-    ({ result: last } = await callUnity("compile/status", { waitMs: 25000, count }, opts));
-    if (last && last.phase === "finished") return last;
+    ({ result: last } = await callUnityListingDialogs("compile/status", { waitMs: 25000, count }, opts, dialogEvents));
+    if (last && (last.phase === "finished" || last.dialogHoldsMainThread)) return last;
   }
   return { ...(last || {}), note: "Compile did not report 'finished' within the poll budget." };
 }
@@ -1280,57 +1529,65 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // ── Combined compile (locally orchestrated: request → poll → result) ──
   if (name === "unity_compile") {
     const { port: explicitPort, project, count } = args ?? {};
+    const dialogEvents = new DialogEventsOfOneCall();
     try {
       const routing = await resolveRouting(explicitPort, project);
-      const { projectPath } = await callUnity("compile/request", {}, routing);
-      const status = await waitForCompile({ ...routing, pinnedPath: projectPath || routing.pinnedPath }, count);
-      return text(JSON.stringify(status, null, 2));
+      const { result: requested, projectPath } = await callUnityListingDialogs("compile/request", {}, routing, dialogEvents);
+      if (requested?.dialogHoldsMainThread) return dialogEvents.appendBlockTo(text(JSON.stringify(requested, null, 2)));
+      const status = await waitForCompile({ ...routing, pinnedPath: projectPath || routing.pinnedPath }, count, dialogEvents);
+      return dialogEvents.appendBlockTo(text(JSON.stringify(status, null, 2)));
     } catch (err) {
-      return toolFailureText(err);
+      return dialogEvents.appendBlockTo(toolFailureText(err));
     }
   }
 
   // ── Play-mode control (locally orchestrated: request → wait on the editor's play-mode event) ──
   if (name === "unity_editor_playmode") {
     const { port: explicitPort, project, action } = args ?? {};
+    const dialogEvents = new DialogEventsOfOneCall();
     try {
       const routing = await resolveRouting(explicitPort, project);
-      const { result: requested, projectPath } = await callUnity("editor/playmode", { action }, routing);
+      const { result: requested, projectPath } = await callUnityListingDialogs("editor/playmode", { action }, routing, dialogEvents);
       const target = action === "play" ? "play" : action === "stop" ? "edit" : null;
       // "Already in play mode" still waits: a play retried across a domain reload lands mid-entry.
-      if (!target || requested?.error) return text(JSON.stringify(requested, null, 2));
-      const settled = await waitForPlayMode(target, target === "play" ? requested.editEntries : undefined, {
-        ...routing,
-        pinnedPath: projectPath || routing.pinnedPath,
-      });
-      return text(JSON.stringify({ action, ...settled }, null, 2));
+      if (!target || requested?.error) return dialogEvents.appendBlockTo(text(JSON.stringify(requested, null, 2)));
+      const settled = await waitForPlayMode(
+        target,
+        target === "play" ? requested.editEntries : undefined,
+        { ...routing, pinnedPath: projectPath || routing.pinnedPath },
+        dialogEvents
+      );
+      return dialogEvents.appendBlockTo(text(JSON.stringify({ action, ...settled }, null, 2)));
     } catch (err) {
-      return toolFailureText(err);
+      return dialogEvents.appendBlockTo(toolFailureText(err));
     }
   }
 
   // ── Combined snapshot capture (locally orchestrated: start → status until finished) ──
   if (name === "unity_memory_snapshot") {
     const { port: explicitPort, project, ...captureArgs } = args ?? {};
+    const dialogEvents = new DialogEventsOfOneCall();
     try {
       const routing = await resolveRouting(explicitPort, project);
       const request = { ...captureArgs, name: captureArgs.name || snapshotName() };
-      const { result: started, projectPath } = await callUnity("memory/snapshot", request, routing);
+      const { result: started, projectPath } = await callUnityListingDialogs("memory/snapshot", request, routing, dialogEvents);
       // A refused start (a bad name, a directory at the path) is final; a main-thread timeout may still be capturing.
       const timedOut = typeof started?.error === "string" && /Timed out/.test(started.error);
-      if (started?.error && !timedOut) return errorText(`Error: ${started.error}`);
+      if (started?.error && !timedOut) return dialogEvents.appendBlockTo(errorText(`Error: ${started.error}`));
       const path = started?.path || (!request.folder && projectPath ? `${projectPath}/MemoryCaptures/${request.name}.snap` : null);
-      if (!path) return errorText(`Error: ${started?.error ?? "the capture did not start"}`);
-      const status = await waitForSnapshot(path, { ...routing, pinnedPath: projectPath || routing.pinnedPath });
-      return text(
-        JSON.stringify(
-          { started: started?.started ?? null, startError: started?.error, flags: started?.flags, editorApplicationActive: started?.editorApplicationActive, ...status },
-          null,
-          2
+      if (!path) return dialogEvents.appendBlockTo(errorText(`Error: ${started?.error ?? "the capture did not start"}`));
+      const status = await waitForSnapshot(path, { ...routing, pinnedPath: projectPath || routing.pinnedPath }, dialogEvents);
+      return dialogEvents.appendBlockTo(
+        text(
+          JSON.stringify(
+            { started: started?.started ?? null, startError: started?.error, flags: started?.flags, editorApplicationActive: started?.editorApplicationActive, ...status },
+            null,
+            2
+          )
         )
       );
     } catch (err) {
-      return toolFailureText(err);
+      return dialogEvents.appendBlockTo(toolFailureText(err));
     }
   }
 
@@ -1339,12 +1596,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (!tool) return errorText(`Unknown tool: ${name}`);
 
   const { port: explicitPort, project, ...routeArgs } = args ?? {};
+  // Only a tool that changes the editor lists its dialogs; a call that reads takes no listing, so
+  // appendBlockTo adds nothing to it.
+  const dialogEvents = new DialogEventsOfOneCall();
+  // A route given a budget waits for each of its steps within it, and the server waits for the
+  // budget plus its own margin (callBridge); a call sent once is not resent once the editor may
+  // have received it.
+  const sentArgs = tool.budgetMs ? { ...routeArgs, waitMs: tool.budgetMs } : routeArgs;
   try {
-    const routing = await resolveRouting(explicitPort, project);
-    const { result } = await callUnity(tool.route, routeArgs, routing);
-    return text(JSON.stringify(result, null, 2));
+    const routing = { ...(await resolveRouting(explicitPort, project)), sentOnce: !!tool.sentOnce };
+    const { result } = tool.mutates
+      ? await callUnityListingDialogs(tool.route, sentArgs, routing, dialogEvents)
+      : await callUnity(tool.route, sentArgs, routing);
+    return dialogEvents.appendBlockTo(text(JSON.stringify(result, null, 2)));
   } catch (err) {
-    return toolFailureText(err);
+    return dialogEvents.appendBlockTo(toolFailureText(err));
   }
 });
 

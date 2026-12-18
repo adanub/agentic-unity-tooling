@@ -8,10 +8,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `com.adanub.unity-mcp`, MIT) for **observing and inspecting a running Unity Editor** from an AI agent:
 console logs, compilation errors, profiler/memory data, frame-debugger events, and
 scene/asset/prefab/project state. It is read-focused by design — the write paths are a script-compile
-trigger and a small set of editor-state controls (console clear, selection set, scene-view focus,
-profiler record on/off, frame debugger on/off, window show/close, play mode, scene open, menu item) and a memory snapshot capture (a file written into the
-project's `MemoryCaptures` folder),
-each marked mutating; nothing edits a scene or an asset.
+trigger, a small set of editor-state controls (console clear, selection set, scene-view focus,
+profiler record on/off, frame debugger on/off, window show/close, play mode, scene open, menu item),
+a memory snapshot capture (a file written into the project's `MemoryCaptures` folder), and, on macOS
+only, real GUI gestures: pressing a modal dialog's button, and clicks, drags and key presses in the
+editor's windows, each posted as an event into Unity's own queue so the window does all a person's
+gesture does. Each is marked mutating; no route edits a scene or an asset itself, and a gesture
+changes one only as the same gesture by a person would.
 
 **Keep this repo 100% generic.** It is vendored into private projects but is meant to be reused and
 published on its own. Do **not** introduce names of any specific consuming project, game, or company into
@@ -57,6 +60,61 @@ HTTP requests arrive on background `HttpListener`/`ThreadPool` threads, but **Un
 `EditorApplication.update`, blocking the request thread until it completes (30s timeout). Handlers therefore
 run on the main thread by default and may freely touch Unity APIs.
 
+On macOS a modal dialog (`EditorUtility.DisplayDialog` and the like) runs its own event loop on the main
+thread, which pumps no `EditorApplication.update` until the dialog closes, so the wait also ends as soon as
+`MacOS/DialogEventLog` records a dialog opening, and at once when it holds one open as the wait starts. The
+answer is an `error` with `dialogHoldsMainThread: true` and `workStarted`: work not started is cancelled and
+never runs; work started (the work the dialog holds, such as a menu item that opened it) goes on once the
+dialog is answered, and its result is not reported. The `dialog/list` and `dialog/press` routes run on the
+request thread and reach the main thread through a run loop source (`MacOS/MainRunLoop`), which a dialog's
+loop runs, so they answer while a dialog is open. The `ping` route runs on the request thread too and reads
+only what `EditorIdentity` holds, because the server pings to find the editor before every call: a ping
+waiting for the main thread would leave every tool, the dialog tools included, unanswered while a dialog
+is open. `editor/playmode-wait`, which waits on the play-mode event on the request thread, also ends when a
+dialog opens or is open, with `dialogHoldsMainThread: true`, since the transition waits for the dialog. The
+memory snapshot status and diff routes read only files, so they answer as usual while a dialog is open.
+
+`DialogEventLog` is the numbered record of every dialog opening and closing, observed from AppKit's window
+notifications (`MacOS/WindowNotifications`), the latest 1000 kept, and kept in `SessionState` across a
+domain reload. A request carrying `listDialogEvents: true` gets back `{ result, dialogEvents }`, listing the
+events after the last one recorded as the request arrived; one carrying `dialogEventsAfterSequence` lists
+the events after that number, which is how a tool that sends several requests lists its whole call. The
+server sends the member with every request of a `mutates: true` tool, and prints the events after the
+result.
+
+A dialog is recorded only once its opening animation ends (`WindowNotifications`), well after its loop has
+started, so a route that can see its own action finish while a dialog opens must not answer on that
+alone. The gesture routes (`gesture/click`, `gesture/drag`) wait for each posted mouse event to be handled
+(`Commands/HandledGuiEvents`). A drag's release is taken inside Unity's drag session, so the route posts a
+marker event after it (`MacOS/PostedEvents`). A drop that opens a dialog (Unity refusing to restructure a
+prefab instance) opens it inside the drop, and the dialog's loop takes the marker at once. The release
+therefore counts as handled only once the marker is taken and an editor update has run after it, which a
+dialog's loop holds back. `gesture/keys` waits for each key's `KeyDown` and `KeyUp` to be handled, then
+for two editor updates before the next key: a window draws what a key changed in the tick after it, and
+a rename field drops text typed before it is drawn. A modifier key reaches no window as an event of its
+own (the key events carry its flag), so only its marker is waited for.
+
+The gesture routes, `dialog/press` and `window/row-location` run one at a time (`Commands/OneGestureAtATime`),
+and refuse a call while another runs: posted events of two gestures would interleave in the editor's one
+queue, a reveal would scroll the rows a drag aims at, and one gesture's cleanup clears the drag marker
+another reads. A second call is refused rather than queued, because once the first has run it would act
+on a window its caller never saw. Each takes the time its steps may take from the `waitMs` the server sends (`Commands/CallBudget`, the
+tool's `budgetMs` in `index.js`), and each of its steps waits for at most what is left of it, while
+`callBridge` waits for the budget plus 35 s. Two waits are outside the budget: the release after a stopped
+mouse gesture or key press, at most 5 s, and the removal of the hooks a gesture or reveal adds to Unity
+(`HandledGuiEvents`, `RowLocation`), at most 5 s once the run loop is reached. A gesture is not refused
+for having little of its budget left: a step whose wait runs out leaves its events queued, and the answer's
+`postedEventsMayStillAct` tells the caller to read the editor's state before sending it again. The removal goes through
+`MainRunLoop.RunOrRunAtNextUpdate`, which a dialog's loop serves, and which falls back to the next editor
+update when the main thread is busy, so a hook is left on until that update at the latest, after the call
+has answered; each removal is safe to run twice. A mouse gesture that stops after its button went down
+posts a release where it went down, and a key press that stops after a key went down posts the ups of the
+key and modifiers it left down, so the editor is not left holding them. Whether the editor handled those
+releases is read from their markers, except while a dialog is open, whose own loop takes every marker at
+once, so then the answer says it is not known. An event posted and not yet handled stays in the editor's
+queue and acts once the editor is free, so the answer says the gesture may still take effect
+(`postedEventsMayStillAct`), and for a click the release where the button went down completes the click.
+
 The exception is `[McpRoute(..., RunOnRequestThread = true)]`: the handler runs on the request thread (for
 long-polling, e.g. `compile/status`) so the editor doesn't block on the wait. **Such handlers must NOT touch
 Unity APIs directly** — they call `RunOnMainThread` for each state snapshot, and must be declared on a type
@@ -80,8 +138,28 @@ managed state mid-call. Both halves are built to ride this out, and changes must
   *entire* reload: a resolution step outside the loop fails instantly on calls that land in that window
   (the original two-layer design's exact bug). Resolution never deletes the persisted selection on a missed
   ping — only budget exhaustion clears it. Multi-call chains (compile request→status) pass `pinnedPath` so
-  the chain can't split across editors mid-reload. All routes must stay idempotent / harmlessly re-runnable
-  because retried calls re-execute on the bridge.
+  the chain can't split across editors mid-reload. Every route must stay idempotent / harmlessly re-runnable
+  because retried calls re-execute on the bridge, except one whose `TOOLS` entry says `sentOnce: true` (a
+  gesture, a dialog press): `callUnity` sends it again only after the connection was refused, which shows
+  the bridge never received it, and answers a connection dropped mid-call (the bridge stopping for an
+  assembly reload the gesture itself caused) with an error saying it may have run.
+
+### macOS interop (`plugin/Editor/MacOS/`)
+
+The dialog and gesture routes call AppKit through the Objective-C runtime (`ObjectiveC.cs`); on another
+operating system each answers with an error saying it works on macOS only, and no native code there is called. `ModalDialogs` reads
+an open dialog (an `NSAlert`'s window: its title, message and buttons) on the main thread;
+`WindowNotifications` observes AppKit's window notifications, from which `DialogEventLog` records each
+dialog opening and closing; `MainRunLoop` runs a request thread's work on the main thread while a dialog's
+loop holds it; `PostedEvents` posts an event into Unity's queue and learns, through AppKit's local event
+monitor and a marker event, that the editor has taken it; `KeyboardLayout` finds the key and modifiers that
+type each character on the current keyboard layout.
+
+Three of them hand native code a pointer to a managed delegate: the run loop source's callback
+(`MainRunLoop`), the notification observer's callbacks (`WindowNotifications`) and the event monitor's
+handler (`PostedEvents`). Each is removed before every assembly reload (and when the editor quits),
+because after the reload the pointer would name a delegate of the unloaded domain, which native code would
+then call. A new piece of interop that registers a callback with native code is torn down the same way.
 
 The `compile/request` trigger uses `AssetDatabase.Refresh()` deferred onto `EditorApplication.update`
 (deliberately **not** `delayCall`, which an unfocused editor can defer indefinitely) so it works with the
@@ -167,12 +245,19 @@ Tools that change editor state carry `mutates: true` in `server/src/index.js`: `
 `unity_selection_set`, `unity_selection_focus_scene_view`, `unity_uitk_expand_inspector`,
 `unity_uitk_set_foldout`, `unity_profiler_record`, `unity_compile_request`
 (plus the orchestrated `unity_compile`), the Frame Debugger's `enable` / `event_data` / `disable`,
-`unity_window_show` / `unity_window_close`, `unity_editor_playmode`, `unity_scene_open` and
-`unity_editor_menu_item`, and the memory snapshot capture (`unity_memory_snapshot`,
+`unity_window_show` / `unity_window_close`, `unity_editor_playmode`, `unity_scene_open`,
+`unity_editor_menu_item`, `unity_dialog_press`, `unity_row_location` (its reveal expands and scrolls the
+window), `unity_click`, `unity_drag` and `unity_key_press`, and the memory snapshot capture (`unity_memory_snapshot`,
 `unity_memory_snapshot_start`). `--list-readonly-tools` emits everything *except* these as
 `mcp__adanub-unity-mcp__<name>` permission strings — consuming projects use that to auto-generate their
 read-only allowlist instead of hand-maintaining it. When adding a state-changing tool, set `mutates: true`
 so it's excluded from the safe set.
+
+The same flag is what makes a tool list the modal dialogs that opened or closed while it ran: the server
+(`DialogEventsOfOneCall` in `index.js`) asks the bridge for them on each of the call's requests and adds a
+block after the result, none when no dialog opened or closed (the bridge side is under "Threading model").
+A locally orchestrated tool that sends several requests passes one `DialogEventsOfOneCall` through all of
+them.
 
 ## Version fragility
 
@@ -207,14 +292,16 @@ hierarchy, asset/search lists) **must** support and honour bounding args (`maxNo
 - **JS (server)**: ESM, `unity_*` tool names, `route` strings matching the plugin's `[McpRoute]`. Keep
   `index.js` declarative — the `CallToolRequestSchema` handler is generic; don't add per-tool branches there
   (the only locally-handled, non-forwarding tools are instance management and the orchestrated
-  `unity_compile` and `unity_memory_snapshot`).
+  `unity_compile`, `unity_editor_playmode` and `unity_memory_snapshot`).
 - The `plugin/` `.meta` files are **tracked** (it's a UPM package); don't gitignore them.
 
 ## Deliberately out of scope
 
 Scene/asset *mutation* tools (this is observability, not "AI builds your scene"); driving a window's
-controls (clicking buttons, setting fields — a deliberate decision for whoever needs it, not an
-inheritance); RenderDoc capture triggering (the trigger is one call, and everything that makes a capture
+controls by anything but a real gesture (an accessibility press action, a key sent to whichever
+application is frontmost, an internal Unity call made in place of the gesture such as
+`DragAndDrop.DropOnHierarchyWindow` instead of a drag), because only the gesture exercises what a
+person's input does; gestures on any operating system but macOS; RenderDoc capture triggering (the trigger is one call, and everything that makes a capture
 worth analysing — scene, camera, controls, naming — is the user's); the test runner and package-registry
 search (both need results collected across editor frames from async Unity APIs — the request-thread
 waiting half exists, but the cross-frame result plumbing does not; memory snapshots needed none, because a capture's

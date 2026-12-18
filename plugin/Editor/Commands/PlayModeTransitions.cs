@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using Adanub.UnityMcp.Editor.MacOS;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 
@@ -44,6 +45,8 @@ namespace Adanub.UnityMcp.Editor.Commands
         {
             EditorApplication.playModeStateChanged -= OnChanged;
             EditorApplication.playModeStateChanged += OnChanged;
+            DialogEventLog.DialogOpened -= WakeWaiters;
+            DialogEventLog.DialogOpened += WakeWaiters;
             lock (Gate)
             {
                 s_editEntries = SessionState.GetInt(EditEntriesKey, 0);
@@ -99,7 +102,8 @@ namespace Adanub.UnityMcp.Editor.Commands
         /// Blocks until the editor is settled in play mode (<paramref name="play"/>) or edit mode,
         /// or — waiting for play with <paramref name="editEntriesAtRequest"/> given — until a return
         /// to edit mode after that request (an EnteredEditMode, or a cancelled entry) says the entry
-        /// did not happen; <paramref name="waitMs"/>
+        /// did not happen, or until a modal dialog holds the main thread, which the transition then
+        /// waits for; <paramref name="waitMs"/>
         /// bounds a transition that never completes. Call from a request thread only: it blocks.
         /// </summary>
         internal static Dictionary<string, object> WaitFor(bool play, int? editEntriesAtRequest, int waitMs)
@@ -112,6 +116,13 @@ namespace Adanub.UnityMcp.Editor.Commands
                 {
                     if (s_state == target)
                         return Result(true, null, null);
+                    if (DialogEventLog.AnyDialogOpen)
+                    {
+                        var dialogHeldResult = Result(false, null, "A modal dialog holds the editor's main thread, and the transition goes on " +
+                                                                   "once it is answered (unity_dialog_list, unity_dialog_press).");
+                        dialogHeldResult["dialogHoldsMainThread"] = true;
+                        return dialogHeldResult;
+                    }
                     if (play && editEntriesAtRequest is { } atRequest && s_editEntries != atRequest)
                         return Result(false, "edit", "The play entry ended back in edit mode: refused by an ExitingEditMode " +
                                                      "handler (a pre-play validation) or stopped. Read the console.");
@@ -121,6 +132,11 @@ namespace Adanub.UnityMcp.Editor.Commands
                     Monitor.Wait(Gate, remaining);
                 }
             }
+        }
+
+        private static void WakeWaiters()
+        {
+            lock (Gate) Monitor.PulseAll(Gate);
         }
 
         private static Dictionary<string, object> Result(bool settled, string ended, string note)
