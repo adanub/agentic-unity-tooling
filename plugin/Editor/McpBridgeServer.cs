@@ -42,6 +42,10 @@ namespace Adanub.UnityMcp.Editor
 
         private const int MainThreadTimeoutMs = 30_000;
 
+        // The longest bound a route that waits for the editor's work takes as waitMs. Every such wait is woken by
+        // the work's own event, so the bound is reached only by work that never ends.
+        internal const int LongestWaitMs = 1_800_000;
+
         // Captured on the main thread (the static ctor runs there) so RunOnMainThread can detect the
         // main thread without assuming it is managed-thread-id 1.
         private static int s_mainThreadId;
@@ -57,7 +61,7 @@ namespace Adanub.UnityMcp.Editor
             s_mainThreadId = Thread.CurrentThread.ManagedThreadId;
 
             EditorApplication.update += OnEditorUpdate;
-            EditorApplication.quitting += Stop;
+            EditorApplication.quitting += OnQuitting;
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
 
             // State a request-thread route reads must be built here, on the main thread, before the
@@ -68,13 +72,14 @@ namespace Adanub.UnityMcp.Editor
             RuntimeHelpers.RunClassConstructor(typeof(DialogEventLog).TypeHandle);
             RuntimeHelpers.RunClassConstructor(typeof(WindowNotifications).TypeHandle);
             RuntimeHelpers.RunClassConstructor(typeof(PostedEvents).TypeHandle);
+            RuntimeHelpers.RunClassConstructor(typeof(Commands.ConsoleCommands).TypeHandle);
 
             // The static ctor runs on every domain load (including after a reload), so this
             // unconditionally (re)starts the bridge; beforeAssemblyReload stops it first.
             Start();
         }
 
-        public static void Start()
+        private static void Start()
         {
             if (s_isRunning) return;
             if (Application.isBatchMode) return;
@@ -98,6 +103,7 @@ namespace Adanub.UnityMcp.Editor
                         Name = "Adanub Unity MCP Bridge",
                     };
                     s_listenerThread.Start();
+                    EditorRecord.WriteListening(port);
 
                     Debug.Log($"[Adanub MCP] Bridge started on http://127.0.0.1:{port}/  (project: {Application.productName})");
                     return;
@@ -114,7 +120,7 @@ namespace Adanub.UnityMcp.Editor
             }
         }
 
-        public static void Stop()
+        private static void Stop()
         {
             if (!s_isRunning && s_listener is null) return;
 
@@ -138,7 +144,15 @@ namespace Adanub.UnityMcp.Editor
 
         private static void OnBeforeAssemblyReload()
         {
-            if (s_isRunning) Stop();
+            if (!s_isRunning) return;
+            EditorRecord.WriteReloading(s_activePort);
+            Stop();
+        }
+
+        private static void OnQuitting()
+        {
+            EditorRecord.Delete();
+            Stop();
         }
 
         // ─── Main-thread pump ───
@@ -313,7 +327,7 @@ namespace Adanub.UnityMcp.Editor
                 object result;
                 if (McpRouteRegistry.TryGet(route, out var entry) && entry.RunOnRequestThread)
                 {
-                    // Long-polling handler: runs on this request thread and hops to the main
+                    // A handler that waits: runs on this request thread and hops to the main
                     // thread itself per snapshot, so the editor never blocks on the wait.
                     try { result = entry.Handler(args); }
                     catch (Exception ex) { result = new { error = ex.GetBaseException().Message, stackTrace = ex.GetBaseException().StackTrace }; }
@@ -323,9 +337,12 @@ namespace Adanub.UnityMcp.Editor
                     result = RunOnMainThread(() => Dispatch(route, args));
                 }
 
+                var answerThenRun = result as AnswerThenRun;
+                if (answerThenRun is not null) result = answerThenRun.Answer;
                 if (dialogEventsAfterSequence.HasValue)
                     result = new { result, dialogEvents = DialogEventLog.ReadAfter(dialogEventsAfterSequence.Value) };
                 SendJson(response, 200, result);
+                if (answerThenRun is not null) RunAtNextUpdate(answerThenRun.Work);
             }
             catch (Exception ex)
             {
@@ -391,8 +408,8 @@ namespace Adanub.UnityMcp.Editor
             catch (Exception ex)
             {
                 // An in-flight response losing its listener to Stop() is expected during a domain
-                // reload (e.g. a compile/status long-poll spanning a clean compile) — the client
-                // retries after the reload, so don't pollute the console for it.
+                // reload (e.g. a compile/status wait spanning a clean compile) — the client
+                // sends it again after the reload, so don't pollute the console for it.
                 var benignShutdown = !s_isRunning && ex is ObjectDisposedException or HttpListenerException;
                 if (!benignShutdown)
                     Debug.LogError($"[Adanub MCP] Failed to send response: {ex.Message}");

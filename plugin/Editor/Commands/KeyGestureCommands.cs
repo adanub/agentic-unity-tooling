@@ -29,7 +29,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             "typed one character at a time, each with the key, and the Shift or Option, that types it on the current layout; a " +
             "character no single key types there (one reached through a dead key, or through no key) is refused, naming it, and " +
             "nothing is posted. Each key goes down, then up, each once the editor has handled the event before it, and the next " +
-            "key waits until two editor updates have run, by which the window has drawn what the key changed (a rename field " +
+            "key waits until the view with keyboard focus has drawn what the key changed (a rename field " +
             "takes text only once drawn). Answers once the last key is handled, or once a modal dialog opens; keys left when the " +
             "call's time runs out are not posted. A press that stops after a key went down (a step not handled in time, or a " +
             "dialog opening) posts the ups of the key and modifiers it left down, so the editor is not left holding them: the " +
@@ -170,10 +170,10 @@ namespace Adanub.UnityMcp.Editor.Commands
                 if (outcome != HandledGuiEvents.Outcome.Met) return $"{press.Modifiers[index]} key going up";
             }
 
-            // What the key changed is drawn in the editor update after the one following its handling: a rename
-            // field drops text typed before it is drawn. A modal dialog's loop holds updates back until it closes.
-            var updatesAtRelease = handledEvents.UpdatesRun;
-            outcome = handledEvents.WaitUntil(seen => seen.UpdatesRun >= updatesAtRelease + 2, budget.RemainingMs(HandlingTimeoutMs));
+            // A rename field drops text typed before it is drawn, so the next key waits for that draw. The
+            // draw is requested from an editor update, which a modal dialog's loop holds back until it closes.
+            outcome = WindowDrawWait.DrawAndRead(() => null, WindowDrawWait.ViewWithKeyboardFocus, WindowDrawWait.Repaint, () => true,
+                budget.RemainingMs(HandlingTimeoutMs), out _, out _);
             return outcome == HandledGuiEvents.Outcome.Met ? null : WindowDrawingAfterKey;
         }
 

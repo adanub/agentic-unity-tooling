@@ -126,6 +126,10 @@ namespace Adanub.UnityMcp.Editor.Commands
                     if (play && editEntriesAtRequest is { } atRequest && s_editEntries != atRequest)
                         return Result(false, "edit", "The play entry ended back in edit mode: refused by an ExitingEditMode " +
                                                      "handler (a pre-play validation) or stopped. Read the console.");
+                    // EnterPlaymode delivers ExitingEditMode before it returns, so an editor still in edit mode
+                    // after the request began no entry.
+                    if (play && editEntriesAtRequest is not null && s_state == State.Edit)
+                        return Result(false, "edit", "The editor did not begin to enter play mode. Read the console.");
                     var remaining = deadline - DateTime.UtcNow;
                     if (remaining <= TimeSpan.Zero)
                         return Result(false, null, $"No {(play ? "EnteredPlayMode" : "EnteredEditMode")} within {waitMs} ms.");
@@ -164,8 +168,8 @@ namespace Adanub.UnityMcp.Editor.Commands
         [McpRoute("editor/playmode-wait",
             "Blocks until a play-mode transition completes, woken by the editor's playModeStateChanged event (no polling). " +
             "Args: target (required) — 'play' or 'edit'; editEntries (optional, from editor/playmode's result) — with target " +
-            "'play', returns as soon as the entry ends back in edit mode instead (ended: 'edit'); waitMs (0-25000, default " +
-            "25000) bounds a transition that never completes. Returns settled, state (edit | play | transitioning), lastEvent, " +
+            "'play', returns as soon as the entry ends back in edit mode instead (ended: 'edit'); waitMs (0-1800000, default " +
+            "1800000) bounds a transition that never completes. Returns settled, state (edit | play | transitioning), lastEvent, " +
             "and ended / note when not settled. A domain reload during the transition drops this request; re-issue it and it " +
             "answers from the reloaded editor's state.",
             RunOnRequestThread = true)]
@@ -174,7 +178,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             var target = args.Value<string>("target")?.ToLowerInvariant();
             if (target is not ("play" or "edit"))
                 return new { error = "'target' is required: play | edit." };
-            var waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 25_000, 0, 25_000);
+            var waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? McpBridgeServer.LongestWaitMs, 0, McpBridgeServer.LongestWaitMs);
             return PlayModeTransitions.WaitFor(target == "play", args.Value<int?>("editEntries"), waitMs);
         }
     }

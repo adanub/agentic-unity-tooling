@@ -157,10 +157,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 lock (_gate)
                 {
                     if (_beingHandled.Count == 0) return false;
-                    var type = _beingHandled.Pop();
-                    if (type == EventType.MouseDown) DragAndDrop.SetGenericData(NoDragPreparedKey, true);
-                    if (type == EventType.MouseDrag) DragPreparedByLastMouseDrag = DragAndDrop.GetGenericData(NoDragPreparedKey) is null;
-                    _handled.Add(type);
+                    RecordAsHandled(_beingHandled.Pop());
                     Monitor.PulseAll(_gate);
                 }
             }
@@ -171,11 +168,22 @@ namespace Adanub.UnityMcp.Editor.Commands
             return false;
         }
 
+        private void RecordAsHandled(EventType type)
+        {
+            if (type == EventType.MouseDown) DragAndDrop.SetGenericData(NoDragPreparedKey, true);
+            if (type == EventType.MouseDrag) DragPreparedByLastMouseDrag = DragAndDrop.GetGenericData(NoDragPreparedKey) is null;
+            _handled.Add(type);
+        }
+
+        // A window that leaves its handling through an exception (GUIUtility.ExitGUI throws one) stops
+        // ProcessEvent before its last delegate, so OnAfterEvent never runs for that event. An update
+        // runs only once the handling has returned, so every event still open then has ended.
         private void OnUpdate()
         {
             lock (_gate)
             {
                 _updatesRun++;
+                while (_beingHandled.Count > 0) RecordAsHandled(_beingHandled.Pop());
                 Monitor.PulseAll(_gate);
             }
         }

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
-using System.Threading;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEditorInternal;
@@ -142,6 +141,16 @@ namespace Adanub.UnityMcp.Editor.Commands
 
         internal static EditorWindow MainPlayModeView() => s_getMainPlayModeView.Invoke(null, null) as EditorWindow;
 
+        /// <summary>The play-mode view Unity counts as the main one, or an open Game view when it counts none.</summary>
+        internal static EditorWindow GameViewOrNull()
+        {
+            var main = MainPlayModeView();
+            if (main != null) return main;
+            var gameViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
+            var open = gameViewType is not null ? Resources.FindObjectsOfTypeAll(gameViewType) : Array.Empty<UnityEngine.Object>();
+            return open.Length > 0 ? open[0] as EditorWindow : null;
+        }
+
         /// <summary>What the Frame Debugger window does after every limit change: mark the scene views
         /// dirty (internal) and repaint the play-mode view, so the frame re-renders at the limit.</summary>
         internal static void RequestRepaint()
@@ -149,7 +158,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             s_setSceneRepaintDirty.Invoke(null, null);
             MainPlayModeView()?.Repaint();
             // A window's own Repaint() request alone did not re-render an unfocused editor's Game
-            // view (measured: zero events after 8 s of polling), while a dock layout change did.
+            // view, while a dock layout change did.
             // RepaintAllViews is the layout-change path made explicit.
             InternalEditorUtility.RepaintAllViews();
         }
@@ -310,8 +319,9 @@ namespace Adanub.UnityMcp.Editor.Commands
 
         // ─── Main-thread steps for the waiting routes ───
 
-        internal static object EnableStep()
+        internal static object EnableOrRefusal(out Dictionary<string, object> answer)
         {
+            answer = null;
             var bindError = FrameDebuggerBindings.Bind();
             if (bindError is not null)
                 return new { error = bindError };
@@ -319,13 +329,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 return new { error = "The Frame Debugger is not supported on this editor's graphics device (it needs the multi-threaded renderer)." };
 
             var notes = new List<string>();
-            var view = FrameDebuggerBindings.MainPlayModeView();
-            if (view == null)
-            {
-                var gameViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
-                var open = gameViewType is not null ? Resources.FindObjectsOfTypeAll(gameViewType) : Array.Empty<UnityEngine.Object>();
-                view = open.Length > 0 ? open[0] as EditorWindow : null;
-            }
+            var view = FrameDebuggerBindings.GameViewOrNull();
             if (view == null)
                 return new { error = "No Game view is open — the Frame Debugger captures only what a play-mode view renders. Open one with window/show type=GameView." };
 
@@ -343,40 +347,40 @@ namespace Adanub.UnityMcp.Editor.Commands
 
             if (!FrameDebuggerBindings.Enabled)
                 FrameDebuggerBindings.SetEnabled(true, ProfilerDriver.connectedProfiler);
-            FrameDebuggerBindings.RequestRepaint();
 
-            return new Dictionary<string, object>
+            answer = new Dictionary<string, object>
             {
                 { "enabled", FrameDebuggerBindings.Enabled },
                 { "pausedNow", paused },
                 { "gameView", view.GetType().Name },
                 { "notes", notes },
             };
+            return null;
         }
 
-        /// <summary>One repaint request plus a count/hash read; the waiting route calls it until the hash holds still.</summary>
-        internal static object[] EnablePoll()
-        {
-            FrameDebuggerBindings.RequestRepaint();
-            return new object[] { FrameDebuggerBindings.Enabled, FrameDebuggerBindings.Count, FrameDebuggerBindings.EventsHash };
-        }
+        /// <summary>The number of the drawn frame's events and their hash; null until the frame has any.</summary>
+        internal static object ReadEventCountOrNull() =>
+            FrameDebuggerBindings.Enabled && FrameDebuggerBindings.Count > 0
+                ? new[] { FrameDebuggerBindings.Count, FrameDebuggerBindings.EventsHash }
+                : null;
 
         internal static object SetLimitStep(int limit)
         {
             if (!FrameDebuggerBindings.Enabled)
                 return new { error = "The Frame Debugger is not enabled. Call framedebugger/enable first." };
+            var gameView = FrameDebuggerBindings.GameViewOrNull();
+            if (gameView == null || !gameView.hasFocus)
+                return new { error = "No Game view is the shown tab of its dock, so none renders. Show it with window/show type=GameView." };
             int count = FrameDebuggerBindings.Count;
             if (limit < 1 || limit > count)
                 return new { error = $"Event index out of range: the frame has {count} events." };
             FrameDebuggerBindings.Limit = limit;
-            FrameDebuggerBindings.RequestRepaint();
             return null;
         }
 
         /// <summary>Reads the event's data if the view has re-rendered at its limit; null until then.</summary>
         internal static object ReadEventDataStep(int index)
         {
-            FrameDebuggerBindings.RequestRepaint();
             var data = FrameDebuggerBindings.NewEventData();
             if (!FrameDebuggerBindings.GetFrameEventData(index, data))
                 return null;
@@ -439,7 +443,7 @@ namespace Adanub.UnityMcp.Editor.Commands
 
     /// <summary>
     /// Frame Debugger routes that wait for the play-mode view to re-render — cross-frame work, so they
-    /// run on the request thread and take main-thread snapshots between waits, like compile/status.
+    /// run on the request thread and wait there for the view's own draw (<see cref="WindowDrawWait"/>).
     /// No static state here: the declaring type's static initialiser would run on the request thread.
     /// </summary>
     public static class FrameDebuggerWaitRoutes
@@ -453,45 +457,30 @@ namespace Adanub.UnityMcp.Editor.Commands
         {
             int waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 5000, 250, 25_000);
 
-            object started = McpBridgeServer.RunOnMainThread(FrameDebuggerCommands.EnableStep);
-            if (started is not Dictionary<string, object> enable)
-                return started;
+            Dictionary<string, object> enable = null;
+            var outcome = DrawGameViewAndRead(() => FrameDebuggerCommands.EnableOrRefusal(out enable), FrameDebuggerCommands.ReadEventCountOrNull,
+                waitMs, out var refusal, out var read);
+            if (refusal is not null) return refusal;
 
-            // The window waits four repaints before it trusts the event list; the equivalent here is a
-            // count that is non-zero and a hash that holds still across two consecutive reads.
-            var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
-            int lastHash = int.MinValue;
-            int stable = 0;
-            int count = 0;
-            bool enabled = false;
-            while (true)
-            {
-                object polled = McpBridgeServer.RunOnMainThread(FrameDebuggerCommands.EnablePoll);
-                if (polled is not object[] snap)
-                    return polled;
-                enabled = (bool)snap[0];
-                count = (int)snap[1];
-                int hash = (int)snap[2];
-                if (enabled && count > 0)
-                    stable = hash == lastHash ? stable + 1 : 0;
-                lastHash = hash;
-                if (stable >= 1 || DateTime.UtcNow >= deadline)
-                    break;
-                Thread.Sleep(100);
-            }
-
-            enable["enabled"] = enabled;
-            enable["eventCount"] = count;
-            enable["eventsHash"] = lastHash;
-            enable["ready"] = enabled && count > 0 && stable >= 1;
-            if (!enabled)
-                enable["error"] = "The Frame Debugger did not enable. Is a Game view visible, and is the graphics device supported?";
-            else if (count == 0)
-                enable["error"] = $"No events arrived within {waitMs} ms: the Game view renders only while the editor APPLICATION has " +
-                                  "OS focus (measured — no bridge-side repaint request substitutes for it). The user must click the " +
-                                  "editor; the bridge never takes focus. The debugger stays enabled — read framedebugger/events after.";
+            var countAndHash = read as int[];
+            enable["eventCount"] = countAndHash?[0] ?? 0;
+            enable["eventsHash"] = countAndHash?[1];
+            enable["ready"] = countAndHash is not null;
+            if (countAndHash is null)
+                enable["error"] = outcome == HandledGuiEvents.Outcome.DialogOpened
+                    ? "A modal dialog opened before the Game view drew its frame. Answer it (unity_dialog_list, unity_dialog_press), then read framedebugger/events."
+                    : $"The Game view drew no frame with events within {waitMs} ms. {NotDrawnHint} The debugger stays enabled — read framedebugger/events after.";
             return enable;
         }
+
+        private const string NotDrawnHint =
+            "With the editor paused, the Game view can need the editor APPLICATION to have OS focus to render, and the bridge never takes it.";
+
+        private static HandledGuiEvents.Outcome DrawGameViewAndRead(Func<object> startOrRefusal, Func<object> readOrNull, int waitMs,
+            out object refusal, out object read) =>
+            WindowDrawWait.DrawAndRead(startOrRefusal,
+                () => FrameDebuggerBindings.GameViewOrNull() is { } gameView && gameView != null ? WindowDrawWait.ViewOf(gameView) : null,
+                _ => FrameDebuggerBindings.RequestRepaint(), readOrNull, waitMs, out refusal, out read);
 
         [McpRoute("framedebugger/event-data",
             "Detail for chosen events: shader, pass, light mode, keywords, mesh, index/instance/draw counts, the BATCH BREAK CAUSE " +
@@ -525,28 +514,17 @@ namespace Adanub.UnityMcp.Editor.Commands
             var failures = new List<string>();
             foreach (int index in indices)
             {
-                object set = McpBridgeServer.RunOnMainThread(() => FrameDebuggerCommands.SetLimitStep(index + 1));
-                if (set is not null)
-                {
-                    failures.Add($"{index}: " + (set is Dictionary<string, object> d && d.TryGetValue("error", out var e) ? e : Describe(set)));
-                    continue;
-                }
-
-                var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
-                object row = null;
-                while (true)
-                {
-                    row = McpBridgeServer.RunOnMainThread(() => FrameDebuggerCommands.ReadEventDataStep(index));
-                    if (row is not null || DateTime.UtcNow >= deadline)
-                        break;
-                    Thread.Sleep(50);
-                }
-                if (row is null)
-                    failures.Add($"{index}: no data within {waitMs} ms — the Game view did not re-render at that limit (it renders only while the editor application has OS focus)");
-                else if (row is Dictionary<string, object>)
+                var outcome = DrawGameViewAndRead(() => FrameDebuggerCommands.SetLimitStep(index + 1), () => FrameDebuggerCommands.ReadEventDataStep(index),
+                    waitMs, out var refusal, out var row);
+                if (row is not null)
                     items.Add(row);
+                else if (refusal is not null)
+                    failures.Add($"{index}: {Describe(refusal)}");
                 else
-                    return row; // the main-thread hop timed out or threw
+                    failures.Add(outcome == HandledGuiEvents.Outcome.DialogOpened
+                        ? $"{index}: a modal dialog opened before the Game view drew this event"
+                        : $"{index}: the Game view drew no data for it within {waitMs} ms. {NotDrawnHint}");
+                if (outcome == HandledGuiEvents.Outcome.DialogOpened) break;
             }
 
             McpBridgeServer.RunOnMainThread(() =>

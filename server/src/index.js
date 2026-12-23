@@ -104,13 +104,13 @@ const TOOLS = [
     description:
       "Status/result of the compile session started by unity_compile_request. Phases: refreshQueued → " +
       "waitingForCompile → compiling → finished; results: clean | errors | noCompile. Returns compiler " +
-      "errors/warnings. A clean compile's domain reload may briefly drop the bridge mid-call — the server " +
-      "retries automatically, so just await the result. Caveat: in play mode the editor may defer compiles " +
+      "errors/warnings. A wait spans the domain reload of a clean compile. " +
+      "Caveat: in play mode the editor may defer compiles " +
       "until play exits, so noCompile + isPlaying:true is inconclusive.",
     inputSchema: {
       type: "object",
       properties: {
-        waitMs: { type: "number", description: "Long-poll up to this many ms for phase=finished (0-25000, default 0 = immediate snapshot)." },
+        waitMs: { type: "number", description: "Answer once the compile has finished, woken by its end; this many ms only bound a compile that never ends (0-1800000, default 0 = the state now)." },
         count: { type: "number", description: "Max compiler messages returned (default 50)." },
       },
     },
@@ -210,7 +210,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        waitMs: { type: "number", description: "How long to wait for the event list to settle (default 5000, max 25000)." },
+        waitMs: { type: "number", description: "The bound on a Game view that draws no frame (default 5000, max 25000); the call answers as soon as it has drawn one." },
       },
     },
     route: "framedebugger/enable",
@@ -497,7 +497,7 @@ const TOOLS = [
       "Press keys on the editor's focused control, with key events posted into the editor's own event queue, so the " +
       "control does all a person's key press does (Return on a selected Hierarchy row or Project window item starts its " +
       "rename; typed text then Return renames it; Escape cancels; Command+D duplicates). Each key goes down, then up, each " +
-      "once the editor has handled the event before it, and the next key waits until two editor updates have run, by which " +
+      "once the editor has handled the event before it, and the next key waits until the view with keyboard focus has drawn, by which " +
       "the window has drawn what the key changed. A text is typed one character at a time, each with the key, and the Shift " +
       "or Option, that types it on the current keyboard layout; a character no single key types there (a dead-key or " +
       "non-keyboard character) is refused, naming it, with nothing posted. Answers once the last key is handled, or once a " +
@@ -598,7 +598,7 @@ const TOOLS = [
       type: "object",
       properties: {
         path: { type: "string", description: "The capture's path (from unity_memory_snapshot or _start)." },
-        waitMs: { type: "number", description: "Long-poll up to this many ms for finished (0-25000, default 0)." },
+        waitMs: { type: "number", description: "Answer once the capture has finished, woken by its end; this many ms only bound a capture that never ends (0-1800000, default 0 = the state now)." },
       },
       required: ["path"],
     },
@@ -1235,8 +1235,8 @@ const INSTANCE_TOOLS = [
   {
     name: "unity_list_instances",
     description:
-      "List all running Unity editors that expose the Adanub MCP bridge (scans ports " +
-      "7890-7899). Use this when more than one editor is open to choose which to target.",
+      "List all running Unity editors that expose the Adanub MCP bridge, one " +
+      "reloading its scripts included. Use this when more than one editor is open to choose which to target.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -1283,19 +1283,15 @@ const PROJECT_PROP = {
   },
 };
 
-// ─── Combined compile tool (locally orchestrated: request → poll → result) ───
-// One call does the whole edit-verify loop, so callers don't hand-orchestrate compile_request +
-// repeated compile_status (+ instance re-listing). Auto-selects the instance, triggers the
-// compile, and polls until it finishes — transparently outlasting the domain-reload bridge drop
-// (callUnity re-resolves the moved port) and re-polling past the empty mid-reload responses.
-// The request call's resolved project identity is pinned for every status poll, so the
-// request/status pair can never split across editors mid-reload.
+// ─── Combined compile tool (request → wait for its end → result) ───
+// One call does the whole edit-verify loop. The request's editor is pinned for the wait, which
+// callUnity sends again to that editor once a clean compile's domain reload has ended.
 const COMPILE_TOOL = {
   name: "unity_compile",
   description:
     "Compile edited scripts in ONE call: triggers AssetDatabase.Refresh + compile, waits for it to " +
-    "finish (transparently handling the domain-reload bridge drop and re-polling past transient empty " +
-    "responses), and returns the result (clean | errors | noCompile) with compiler messages. Prefer this " +
+    "finish, through the domain reload of a clean compile, " +
+    "and returns the result (clean | errors | noCompile) with compiler messages. Prefer this " +
     "after editing .cs files instead of the separate unity_compile_request + unity_compile_status loop. " +
     "Works without focusing the editor. Caveat: in play mode the editor may defer compiles until play " +
     "exits, so noCompile + isPlaying:true is inconclusive.",
@@ -1310,9 +1306,9 @@ const COMPILE_TOOL = {
   mutates: true,
 };
 
-// Each poll long-polls the bridge up to 25s for phase=finished; this caps the total wait so a stuck
-// or never-finishing compile can't hang the call indefinitely (8 × 25s ≈ 200s worst case).
-const COMPILE_MAX_POLLS = 8;
+// The bound sent with each wait for the editor's work, which its own event ends: reached only by work
+// that never ends.
+const WORK_WAIT_LIMIT_MS = 1800000;
 
 // ─── Combined snapshot capture (locally orchestrated: start → status until finished) ───
 // One call captures and waits. A name is always sent — generated here when the caller gives none — so a
@@ -1343,39 +1339,22 @@ const SNAPSHOT_TOOL = {
   mutates: true,
 };
 
-// Each status poll long-polls up to 25 s. A capture writes its file inside the start call, so the first poll
-// normally answers at once; the cap keeps a stuck capture from hanging the call.
-const SNAPSHOT_MAX_POLLS = 4;
-
 function snapshotName() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
   return `snapshot_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
 }
 
-async function waitForSnapshot(path, opts, dialogEvents) {
-  let last;
-  for (let i = 0; i < SNAPSHOT_MAX_POLLS; i++) {
-    ({ result: last } = await callUnityListingDialogs("memory/snapshot-status", { path, waitMs: 25000 }, opts, dialogEvents));
-    if (last && (last.finished || last.error)) return last;
-  }
-  return { ...(last || {}), note: "The capture did not report finished within the poll budget; poll unity_memory_snapshot_status with this path." };
+async function waitForSnapshot(path, routing, dialogEvents) {
+  const { result } = await callUnityListingDialogs("memory/snapshot-status", { path, waitMs: WORK_WAIT_LIMIT_MS }, routing, dialogEvents);
+  return result?.finished || result?.error
+    ? result
+    : { ...result, note: "The capture has not finished: a domain reload ended the wait for it, or it never reported its end. Read the file again with unity_memory_snapshot_status." };
 }
 
-// Each wait blocks on the editor's play-mode event for up to 25 s; a domain reload drops the request and
-// callUnity re-resolves the editor, so the next wait answers from the reloaded state. A wait that ends
-// with the editor still where it started (no transition in progress) is final: the entry never began.
-// Waiting again is only for a transition still in progress, capped (4 × 25 s) so one that never
-// completes cannot hang the call.
-const PLAYMODE_MAX_WAITS = 4;
-
-async function waitForPlayMode(target, editEntries, opts, dialogEvents) {
-  let last;
-  for (let i = 0; i < PLAYMODE_MAX_WAITS; i++) {
-    ({ result: last } = await callUnityListingDialogs("editor/playmode-wait", { target, editEntries, waitMs: 25000 }, opts, dialogEvents));
-    if (!last || last.settled || last.error || last.ended || last.dialogHoldsMainThread || last.state !== "transitioning") return last;
-  }
-  return { ...(last || {}), note: "The play-mode transition did not complete within the wait budget." };
+async function waitForPlayMode(target, editEntries, routing, dialogEvents) {
+  const { result } = await callUnityListingDialogs("editor/playmode-wait", { target, editEntries, waitMs: WORK_WAIT_LIMIT_MS }, routing, dialogEvents);
+  return result;
 }
 
 // ─── CLI: emit the read-only tool permission names (for the bootstrap allowlist) ───
@@ -1472,27 +1451,18 @@ const toolFailureText = (err) =>
       )
     : errorText(`Error: ${err.message}`);
 
-// Per-call routing: a 'project' override resolves to the instance's current port PLUS its
-// project identity, so callUnity treats it like an explicit port (never mutating the saved
-// selection) while still following the project if a domain reload moves it to another port.
-async function resolveRouting(explicitPort, project) {
+// Per-call routing. Neither override changes the saved selection.
+function resolveRouting(explicitPort, project) {
   if (!project) return { explicitPort };
   if (explicitPort) throw new Error("Pass either 'project' or 'port', not both.");
-  const resolved = await resolveProjectIdentity(project);
-  if (resolved.error) throw new Error(resolved.error);
-  return { explicitPort: resolved.instance.port, pinnedPath: resolved.instance.projectPath };
+  return { pinnedPath: resolveProjectIdentity(project).projectPath };
 }
 
-// Poll compile/status until it reports phase=finished. callUnity rides out the domain-reload
-// bridge drop (re-resolving the moved port); this loop additionally re-polls past the empty/non-finished
-// responses the bridge can return mid-reload, so a single unity_compile call resolves to the result.
-async function waitForCompile(opts, count, dialogEvents) {
-  let last;
-  for (let i = 0; i < COMPILE_MAX_POLLS; i++) {
-    ({ result: last } = await callUnityListingDialogs("compile/status", { waitMs: 25000, count }, opts, dialogEvents));
-    if (last && (last.phase === "finished" || last.dialogHoldsMainThread)) return last;
-  }
-  return { ...(last || {}), note: "Compile did not report 'finished' within the poll budget." };
+async function waitForCompile(routing, count, dialogEvents) {
+  const { result } = await callUnityListingDialogs("compile/status", { waitMs: WORK_WAIT_LIMIT_MS, count }, routing, dialogEvents);
+  return result?.phase === "finished" || result?.dialogHoldsMainThread || result?.error
+    ? result
+    : { ...result, note: `The compile did not finish within ${WORK_WAIT_LIMIT_MS / 1000} s.` };
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -1502,7 +1472,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (name === "unity_list_instances") {
     const instances = await discoverInstances();
     if (instances.length === 0) {
-      return text("No Unity editors with the Adanub MCP bridge are running (scanned 7890-7899).");
+      return text("No Unity editors with the Adanub MCP bridge are running.");
     }
     return text(
       `Found ${instances.length} Unity editor(s):\n${describeInstances(instances)}\n\n` +
@@ -1514,27 +1484,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { port, project } = args ?? {};
     if (!port && !project) return errorText("unity_select_instance requires a 'project' or a 'port'.");
     if (port && project) return errorText("Pass either 'project' or 'port', not both.");
-    let targetPort = port;
-    if (project) {
-      const resolved = await resolveProjectIdentity(project);
-      if (resolved.error) return errorText(resolved.error);
-      targetPort = resolved.instance.port;
+    try {
+      const selected = selectInstance({ port, project });
+      return text(`Selected ${selected.projectName} on port ${selected.port} (Unity ${selected.unityVersion}).\n${selected.projectPath}`);
+    } catch (err) {
+      return toolFailureText(err);
     }
-    const res = await selectInstance(targetPort);
-    if (res.error) return errorText(res.error);
-    const s = res.selected;
-    return text(`Selected ${s.projectName} on port ${s.port} (Unity ${s.unityVersion}).\n${s.projectPath}`);
   }
 
-  // ── Combined compile (locally orchestrated: request → poll → result) ──
+  // ── Combined compile (request → wait for its end → result) ──
   if (name === "unity_compile") {
     const { port: explicitPort, project, count } = args ?? {};
     const dialogEvents = new DialogEventsOfOneCall();
     try {
-      const routing = await resolveRouting(explicitPort, project);
+      const routing = resolveRouting(explicitPort, project);
       const { result: requested, projectPath } = await callUnityListingDialogs("compile/request", {}, routing, dialogEvents);
       if (requested?.dialogHoldsMainThread) return dialogEvents.appendBlockTo(text(JSON.stringify(requested, null, 2)));
-      const status = await waitForCompile({ ...routing, pinnedPath: projectPath || routing.pinnedPath }, count, dialogEvents);
+      const status = await waitForCompile({ ...routing, pinnedPath: projectPath }, count, dialogEvents);
       return dialogEvents.appendBlockTo(text(JSON.stringify(status, null, 2)));
     } catch (err) {
       return dialogEvents.appendBlockTo(toolFailureText(err));
@@ -1546,7 +1512,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { port: explicitPort, project, action } = args ?? {};
     const dialogEvents = new DialogEventsOfOneCall();
     try {
-      const routing = await resolveRouting(explicitPort, project);
+      const routing = resolveRouting(explicitPort, project);
       const { result: requested, projectPath } = await callUnityListingDialogs("editor/playmode", { action }, routing, dialogEvents);
       const target = action === "play" ? "play" : action === "stop" ? "edit" : null;
       // "Already in play mode" still waits: a play retried across a domain reload lands mid-entry.
@@ -1554,7 +1520,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const settled = await waitForPlayMode(
         target,
         target === "play" ? requested.editEntries : undefined,
-        { ...routing, pinnedPath: projectPath || routing.pinnedPath },
+        { ...routing, pinnedPath: projectPath },
         dialogEvents
       );
       return dialogEvents.appendBlockTo(text(JSON.stringify({ action, ...settled }, null, 2)));
@@ -1568,7 +1534,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { port: explicitPort, project, ...captureArgs } = args ?? {};
     const dialogEvents = new DialogEventsOfOneCall();
     try {
-      const routing = await resolveRouting(explicitPort, project);
+      const routing = resolveRouting(explicitPort, project);
       const request = { ...captureArgs, name: captureArgs.name || snapshotName() };
       const { result: started, projectPath } = await callUnityListingDialogs("memory/snapshot", request, routing, dialogEvents);
       // A refused start (a bad name, a directory at the path) is final; a main-thread timeout may still be capturing.
@@ -1576,7 +1542,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (started?.error && !timedOut) return dialogEvents.appendBlockTo(errorText(`Error: ${started.error}`));
       const path = started?.path || (!request.folder && projectPath ? `${projectPath}/MemoryCaptures/${request.name}.snap` : null);
       if (!path) return dialogEvents.appendBlockTo(errorText(`Error: ${started?.error ?? "the capture did not start"}`));
-      const status = await waitForSnapshot(path, { ...routing, pinnedPath: projectPath || routing.pinnedPath }, dialogEvents);
+      const status = await waitForSnapshot(path, { ...routing, pinnedPath: projectPath }, dialogEvents);
       return dialogEvents.appendBlockTo(
         text(
           JSON.stringify(
@@ -1604,7 +1570,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   // have received it.
   const sentArgs = tool.budgetMs ? { ...routeArgs, waitMs: tool.budgetMs } : routeArgs;
   try {
-    const routing = { ...(await resolveRouting(explicitPort, project)), sentOnce: !!tool.sentOnce };
+    const routing = { ...(resolveRouting(explicitPort, project)), sentOnce: !!tool.sentOnce };
     const { result } = tool.mutates
       ? await callUnityListingDialogs(tool.route, sentArgs, routing, dialogEvents)
       : await callUnity(tool.route, sentArgs, routing);

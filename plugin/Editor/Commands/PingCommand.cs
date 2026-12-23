@@ -24,10 +24,10 @@ namespace Adanub.UnityMcp.Editor.Commands
     /// </summary>
     internal static class EditorIdentity
     {
-        private static readonly string UnityVersion;
-        private static readonly string ProjectName;
-        private static readonly string ProjectPath;
-        private static readonly int ProcessId;
+        internal static readonly string UnityVersion;
+        internal static readonly string ProjectName;
+        internal static readonly string ProjectPath;
+        internal static readonly int ProcessId;
         private static volatile bool s_isPlaying;
         private static volatile bool s_isCompiling;
 

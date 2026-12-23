@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text.RegularExpressions;
-using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
@@ -26,7 +25,7 @@ namespace Adanub.UnityMcp.Editor.Commands
     /// file/line/column) and persisted across the domain reload so warnings survive recompiles.
     ///
     /// Also owns the compile *session* routes (compile/request + compile/status): an external
-    /// agent that edits scripts on disk can trigger an AssetDatabase.Refresh and then long-poll
+    /// agent that edits scripts on disk can trigger an AssetDatabase.Refresh and then wait on
     /// the session until the resulting compile finishes (or is found to be unnecessary). The
     /// session survives the success-path domain reload via SessionState.
     /// </summary>
@@ -323,7 +322,6 @@ namespace Adanub.UnityMcp.Editor.Commands
             CompilationPipeline.compilationFinished += OnCompilationFinished;
             CompilationPipeline.assemblyCompilationFinished += OnAssemblyCompiled;
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReloadSession;
-            EditorApplication.update += OnEditorTickSession;
             _compileHooked = true;
         }
 
@@ -336,10 +334,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             // already in flight when the session started would otherwise be mistaken for ours,
             // finishing the session with its result while the queued refresh never executes.
             if (_refreshDone && (_sessionPhase == PhaseRefreshQueued || _sessionPhase == PhaseWaitingForCompile))
-            {
-                _sessionPhase = PhaseCompiling;
-                PersistSession();
-            }
+                SetPhase(PhaseCompiling);
         }
 
         private static void OnAssemblyCompiled(string assemblyPath, CompilerMessage[] messages)
@@ -429,13 +424,15 @@ namespace Adanub.UnityMcp.Editor.Commands
         // Phases: idle → refreshQueued → waitingForCompile → compiling → finished.
         // Results (only when finished): clean | errors | noCompile.
         //
-        // The refresh is deferred by a couple of EditorApplication.update ticks so the HTTP
-        // response for compile/request is flushed before the (synchronous) refresh/import work
-        // starts. NOT delayCall: an unfocused editor services update but can defer delayCall
-        // indefinitely (it rides the GUI/inspector cycle), and triggering a compile without
-        // having to focus the editor is the whole point of this route. On a clean compile Unity
-        // reloads the domain; the session survives via SessionState and is restored as
-        // finished/clean with domainReloaded=true.
+        // The refresh runs once compile/request's answer has been sent (AnswerThenRun), on
+        // EditorApplication.update and NOT delayCall: an unfocused editor services update but can
+        // defer delayCall indefinitely (it rides the GUI/inspector cycle), and triggering a compile
+        // without having to focus the editor is the whole point of this route. As the refresh returns,
+        // Unity already knows whether scripts are to be compiled (EditorApplication.isCompiling), so
+        // noCompile is decided there. A clean compile reloads the domain before another editor update
+        // runs: the session survives it via SessionState and is restored as finished/clean with
+        // domainReloaded=true. So an update that does run after compilationFinished shows that no
+        // reload followed, and by then Unity has recorded whether the compile failed.
 
         private const string PhaseIdle = "idle";
         private const string PhaseRefreshQueued = "refreshQueued";
@@ -447,19 +444,12 @@ namespace Adanub.UnityMcp.Editor.Commands
         private const string ResultErrors = "errors";
         private const string ResultNoCompile = "noCompile";
 
-        // Quiet time (no compiling, no importing) after the refresh before concluding that no
-        // compile was needed. Activity restarts the timer, so slow imports don't cause a false
-        // noCompile while a script compile is still queued behind them.
-        private const double NoCompileGraceSeconds = 2.0;
-
         private const string SessionKey = "Adanub_UnityMcp_CompileSession";
 
         private static int _sessionId;
         private static string _sessionPhase = PhaseIdle;
         private static string _sessionResult;      // null until finished
         private static bool _sessionDomainReloaded;
-        private static double _sessionQuietSince;  // timeSinceStartup when the grace timer (re)started
-        private static int _refreshTicksRemaining; // >0: update ticks until the deferred refresh runs
         private static bool _refreshDone;          // the current session's AssetDatabase.Refresh has executed
 
         [Serializable]
@@ -470,6 +460,27 @@ namespace Adanub.UnityMcp.Editor.Commands
             public string Result;
             public bool ReloadPending;
             public bool DomainReloaded;
+        }
+
+        private static void SetPhase(string phase, string result = null)
+        {
+            _sessionPhase = phase;
+            _sessionResult = result;
+            PersistSession();
+            CompileSessionEnd.Set(phase is PhaseFinished or PhaseIdle);
+        }
+
+        // Never the bridge's own queue, which also runs what is queued while it is being emptied:
+        // that would run within the current update instead of at the next one.
+        private static void AtNextUpdate(Action work)
+        {
+            void Run()
+            {
+                EditorApplication.update -= Run;
+                work();
+            }
+
+            EditorApplication.update += Run;
         }
 
         private static void PersistSession(bool reloadPending = false)
@@ -503,21 +514,19 @@ namespace Adanub.UnityMcp.Editor.Commands
 
         private static void RestoreSession()
         {
-            string json = SessionState.GetString(SessionKey, "");
-            if (string.IsNullOrEmpty(json)) return;
-
-            SessionSnapshot snap;
-            try { snap = JsonConvert.DeserializeObject<SessionSnapshot>(json); }
-            catch { return; }
-            if (snap is null) return;
+            var snap = ReadPersistedSession();
+            if (snap is null)
+            {
+                CompileSessionEnd.Set(true);
+                return;
+            }
 
             _sessionId = snap.Id;
             _sessionDomainReloaded = snap.DomainReloaded;
 
             if (!snap.ReloadPending)
             {
-                _sessionPhase = snap.Phase ?? PhaseIdle;
-                _sessionResult = snap.Result;
+                SetPhase(snap.Phase ?? PhaseIdle, snap.Result);
                 return;
             }
 
@@ -526,119 +535,88 @@ namespace Adanub.UnityMcp.Editor.Commands
                 case PhaseRefreshQueued:
                 case PhaseWaitingForCompile:
                     // The reload pre-empted the session before its compile began (play-mode
-                    // entry, user-triggered reload, ...). Re-arm the refresh in the new domain
+                    // entry, user-triggered reload, ...). Queue the refresh again in the new domain
                     // rather than reporting a compile that never happened.
-                    _sessionPhase = PhaseRefreshQueued;
-                    _sessionResult = null;
-                    _refreshDone = false;
-                    _refreshTicksRemaining = 2;
+                    QueueRefresh();
                     break;
 
                 default:
-                    // compiling/finished: the reload is the clean compile's own assembly swap
-                    // (compilationFinished fires before the reload, so compiling here is the
-                    // rare missed-event case — the swap still means the compile succeeded).
-                    _sessionPhase = PhaseFinished;
-                    _sessionResult = snap.Result ?? ResultClean;
+                    // compiling/finished: the reload is the clean compile's own assembly swap,
+                    // which runs before the update that would have ended the session.
                     _sessionDomainReloaded = true;
+                    SetPhase(PhaseFinished, snap.Result ?? ResultClean);
                     break;
             }
-            PersistSession();
+        }
+
+        private static SessionSnapshot ReadPersistedSession()
+        {
+            var json = SessionState.GetString(SessionKey, "");
+            if (string.IsNullOrEmpty(json)) return null;
+            try { return JsonConvert.DeserializeObject<SessionSnapshot>(json); }
+            catch { return null; }
         }
 
         private static void OnCompilationFinished(object context)
         {
-            // Only compiling — pre-session compiles must not finish the session (their start was
-            // rejected above, so their finish must be too).
+            // Waiting while a compile finishes: that compile was already running when the session's
+            // refresh ran, so whether the changes on disk need one of their own is asked again.
+            if (_sessionPhase == PhaseWaitingForCompile) QueueRefresh();
             if (_sessionPhase != PhaseCompiling) return;
 
-            bool anyErrors;
-            lock (_compileMessages) anyErrors = _compileMessages.Exists(m => m.Severity == "error");
-            _sessionPhase = PhaseFinished;
-            _sessionResult = anyErrors ? ResultErrors : ResultClean;
-            PersistSession();
+            var finishedSessionId = _sessionId;
+            AtNextUpdate(() => EndCompileWithoutReload(finishedSessionId));
         }
 
-        private static void OnEditorTickSession()
+        private static void EndCompileWithoutReload(int finishedSessionId)
         {
-            if (_refreshTicksRemaining > 0)
-            {
-                _refreshTicksRemaining--;
-                if (_refreshTicksRemaining == 0) DoScheduledRefresh();
-            }
-
-            if (_sessionPhase != PhaseWaitingForCompile) return;
-
-            if (EditorApplication.isCompiling || EditorApplication.isUpdating)
-            {
-                _sessionQuietSince = EditorApplication.timeSinceStartup;
-                return;
-            }
-
-            if (EditorApplication.timeSinceStartup - _sessionQuietSince >= NoCompileGraceSeconds)
-            {
-                _sessionPhase = PhaseFinished;
-                _sessionResult = ResultNoCompile;
-                PersistSession();
-            }
+            if (_sessionId != finishedSessionId || _sessionPhase != PhaseCompiling || EditorApplication.isCompiling) return;
+            SetPhase(PhaseFinished, EditorUtility.scriptCompilationFailed ? ResultErrors : ResultClean);
         }
 
-        private static void DoScheduledRefresh()
+        private static void QueueRefresh()
         {
-            if (_sessionPhase != PhaseRefreshQueued) return; // superseded, or compile already started
+            _refreshDone = false;
+            SetPhase(PhaseRefreshQueued);
+            var queuedSessionId = _sessionId;
+            AtNextUpdate(() => Refresh(queuedSessionId));
+        }
+
+        private static void Refresh(int queuedSessionId)
+        {
+            if (_sessionId != queuedSessionId || _sessionPhase != PhaseRefreshQueued || _refreshDone) return;
 
             _refreshDone = true; // before Refresh — compilationStarted can fire inside it
             AssetDatabase.Refresh();
 
-            if (_sessionPhase == PhaseRefreshQueued) // compilationStarted may have fired inside Refresh
-            {
-                _sessionPhase = PhaseWaitingForCompile;
-                _sessionQuietSince = EditorApplication.timeSinceStartup;
-                PersistSession();
-            }
+            if (_sessionPhase != PhaseRefreshQueued) return; // compilationStarted fired inside Refresh
+            if (EditorApplication.isCompiling) SetPhase(PhaseWaitingForCompile);
+            else SetPhase(PhaseFinished, ResultNoCompile);
         }
 
         [McpRoute("compile/request",
             "Trigger an AssetDatabase.Refresh so the editor picks up script changes made on disk and compiles them. " +
-            "Returns immediately; poll compile/status (use waitMs to long-poll) until phase=finished.")]
+            "Answers before the refresh starts; compile/status with waitMs then answers once the compile has ended.")]
         public static object RequestCompile(JObject args)
         {
             EnsureCompilationHook();
 
             _sessionId++;
-            _sessionPhase = PhaseRefreshQueued;
-            _sessionResult = null;
             _sessionDomainReloaded = false;
             _refreshDone = false;
-            PersistSession();
+            SetPhase(PhaseRefreshQueued);
 
-            // Two update ticks ≈ enough for the request thread to flush the HTTP response;
-            // see the deferral note at the top of this region for why this is not delayCall.
-            _refreshTicksRemaining = 2;
-
-            return new Dictionary<string, object>
+            var requestedSessionId = _sessionId;
+            return new AnswerThenRun(new Dictionary<string, object>
             {
                 { "sessionId", _sessionId },
                 { "phase", _sessionPhase },
                 { "isPlaying", EditorApplication.isPlaying },
-            };
+            }, () => Refresh(requestedSessionId));
         }
-
-        // Main-thread snapshot for the request-thread long-poll. Returned as a 2-element array
-        // (phase, payload) so the caller can distinguish a real snapshot from the anonymous
-        // error object RunOnMainThread substitutes on timeout/exception — matching by shape is
-        // airtight where a captured-local sentinel is not (a late-running or throwing lambda
-        // can leave a stale/partial local behind).
-        internal static object[] SnapshotStatus(int maxMessages)
-        {
-            return new object[] { _sessionPhase, BuildStatusPayload(maxMessages) };
-        }
-
-        internal const string PhaseFinishedValue = PhaseFinished;
-        internal const string PhaseIdleValue = PhaseIdle;
 
         // Main thread only.
-        private static object BuildStatusPayload(int maxMessages)
+        internal static object BuildStatusPayload(int maxMessages)
         {
             int errors = 0, warnings = 0;
             var messages = new List<object>();
@@ -682,40 +660,25 @@ namespace Adanub.UnityMcp.Editor.Commands
     }
 
     /// <summary>
-    /// Long-polling compile/status route. Lives in its own type with no static state because
-    /// RunOnRequestThread handlers are invoked on a ThreadPool thread, which would run the
-    /// declaring type's static initialiser there — for <see cref="ConsoleCommands"/> that means
-    /// SessionState reads off the main thread during the editor's [InitializeOnLoad] window.
-    /// All ConsoleCommands access happens inside the main-thread hop instead.
+    /// compile/status, which waits on a request thread for the compile session to end. Lives in its own
+    /// type with no static state because RunOnRequestThread handlers are invoked on a ThreadPool thread,
+    /// which would run the declaring type's static initialiser there — for <see cref="ConsoleCommands"/>
+    /// that means SessionState reads off the main thread. All ConsoleCommands access happens inside the
+    /// main-thread hop instead, and the wait is on <see cref="CompileSessionEnd"/>.
     /// </summary>
     public static class CompileStatusRoute
     {
         [McpRoute("compile/status",
-            "Status of the compile session started by compile/request. Args: waitMs (0-25000 — long-poll until " +
-            "finished or the wait elapses), count (max messages, default 50). On a clean compile the domain reload " +
-            "briefly drops the bridge connection — retry the call and it will report finished.",
+            "Status of the compile session started by compile/request. Args: waitMs (0-1800000 — answer once the session has " +
+            "finished, woken by its end; the time only bounds a compile that never ends), count (max messages, default 50). On a " +
+            "clean compile the domain reload briefly drops the bridge connection — send the call again and it reports finished.",
             RunOnRequestThread = true)]
         public static object GetCompileStatus(JObject args)
         {
-            int waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 0, 0, 25_000);
-            int maxMessages = Math.Max(1, args.Value<int?>("count") ?? 50);
-
-            var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
-            while (true)
-            {
-                object result = McpBridgeServer.RunOnMainThread(() => ConsoleCommands.SnapshotStatus(maxMessages));
-                if (result is not object[] snap)
-                    return result; // hop timed out or threw; result is the error object
-
-                var phase = (string)snap[0];
-                object payload = snap[1];
-                if (phase == ConsoleCommands.PhaseFinishedValue ||
-                    phase == ConsoleCommands.PhaseIdleValue ||
-                    DateTime.UtcNow >= deadline)
-                    return payload;
-
-                Thread.Sleep(250);
-            }
+            var waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 0, 0, McpBridgeServer.LongestWaitMs);
+            var maxMessages = Math.Max(1, args.Value<int?>("count") ?? 50);
+            CompileSessionEnd.WaitUntilEndedOrDialogOpen(waitMs);
+            return McpBridgeServer.RunOnMainThread(() => ConsoleCommands.BuildStatusPayload(maxMessages));
         }
     }
 }

@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using Adanub.UnityMcp.Editor.Snapshot;
 using Newtonsoft.Json.Linq;
 using Unity.Profiling.Memory;
+using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
 using Profiler = UnityEngine.Profiling.Profiler;
@@ -33,8 +35,8 @@ namespace Adanub.UnityMcp.Editor.Commands
         private const int MaxCollectionPasses = 6;
 
         [McpRoute("memory/snapshot",
-            "Start a memory snapshot of this editor and return its path at once; then poll memory/snapshot-status (waitMs to long-poll) " +
-            "until finished. Args: name (file name without extension; default <product>_<timestamp>; a name whose file exists or is being " +
+            "Start a memory snapshot of this editor and return its path; memory/snapshot-status with waitMs then answers once it is " +
+            "finished. Args: name (file name without extension; default <product>_<timestamp>; a name whose file exists or is being " +
             "captured returns that capture instead of starting another, so a retried call is harmless), folder (absolute or " +
             "project-relative, default MemoryCaptures - the Memory Profiler package's folder), flags (CaptureFlags names, default " +
             "NativeObjects, NativeAllocations - everything memory/snapshot-diff reads, about 45 MB for an editor; add ManagedObjects, " +
@@ -77,13 +79,16 @@ namespace Adanub.UnityMcp.Editor.Commands
             if (Directory.Exists(path))
                 return new { error = $"a directory occupies {path}; choose another name or folder.", path };
 
-            Directory.CreateDirectory(folder);
-            if (args.Value<bool?>("collectGarbage") ?? true)
-                CollectGarbage();
+            // Unity takes no snapshot while it compiles, and then never calls the finish callback.
+            if (EditorApplication.isCompiling)
+                return new { error = "Unity takes no memory snapshot while it compiles scripts. Send this again once the compile has ended.", path };
 
+            Directory.CreateDirectory(folder);
             MemorySnapshotStatusRoute.Begin(path);
             try
             {
+                if (args.Value<bool?>("collectGarbage") ?? true)
+                    CollectGarbage();
                 MemoryProfiler.TakeSnapshot(path, (reported, success) => MemorySnapshotStatusRoute.Finish(path, success, reported), flags);
             }
             catch (Exception ex)
@@ -98,7 +103,7 @@ namespace Adanub.UnityMcp.Editor.Commands
         {
             { "path", path },
             { "started", started },
-            { "note", started ? "Capture started; poll memory/snapshot-status with this path." : "A capture of this path already exists or is running; nothing was started." },
+            { "note", started ? "Capture started; memory/snapshot-status with this path says when it is finished." : "A capture of this path already exists or is running; nothing was started." },
             { "flags", flags.ToString() },
             // Recorded beside every capture: an unfocused editor may tick less often.
             { "editorApplicationActive", InternalEditorUtility.isApplicationActive },
@@ -127,7 +132,7 @@ namespace Adanub.UnityMcp.Editor.Commands
     }
 
     /// <summary>
-    /// Long-polling memory/snapshot-status. It reads only the file and this domain's record of the
+    /// memory/snapshot-status, which waits for a capture this domain started to call back. It reads only the file and this domain's record of the
     /// capture's finish callback, so it answers across a domain reload and never waits on the editor.
     /// Runs on the request thread, so this type holds no state whose initialiser touches Unity.
     /// </summary>
@@ -159,6 +164,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 record.Finished = true;
                 record.Success = success;
                 record.ReportedPath = reportedPath;
+                Monitor.PulseAll(_captures);
             }
         }
 
@@ -169,8 +175,8 @@ namespace Adanub.UnityMcp.Editor.Commands
         }
 
         [McpRoute("memory/snapshot-status",
-            "Whether the snapshot at a path is a finished capture. Args: path (required, from memory/snapshot), waitMs (0-25000: long-poll " +
-            "until finished or the wait elapses). Reads only the file, so it answers across a domain reload. state: missing | incomplete | " +
+            "Whether the snapshot at a path is a finished capture. Args: path (required, from memory/snapshot), waitMs (0-1800000: " +
+            "answer once a capture running in this domain has called back; the time only bounds one that never does). Reads only the file, so it answers across a domain reload. state: missing | incomplete | " +
             "complete | invalid; finished is true once the file is complete, or once the capture failed (an invalid file, or the capture's " +
             "own callback reporting failure while its domain lives).",
             RunOnRequestThread = true)]
@@ -180,48 +186,42 @@ namespace Adanub.UnityMcp.Editor.Commands
             if (string.IsNullOrEmpty(path))
                 return new { error = "path is required (memory/snapshot returns it)." };
             path = Path.GetFullPath(path);
-            int waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 0, 0, 25_000);
+            int waitMs = Math.Clamp(args.Value<int?>("waitMs") ?? 0, 0, McpBridgeServer.LongestWaitMs);
 
-            var deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
-            while (true)
+            bool known;
+            bool? callback = null;
+            string reportedPath = null;
+            lock (_captures)
             {
-                var check = SnapshotFile.Check(path);
-                bool? callback = null;
-                string reportedPath = null;
-                lock (_captures)
+                known = _captures.TryGetValue(path, out var record);
+                var waited = Stopwatch.StartNew();
+                while (known && !record.Finished && waitMs > waited.ElapsedMilliseconds)
+                    Monitor.Wait(_captures, (int)(waitMs - waited.ElapsedMilliseconds));
+                if (known && record.Finished)
                 {
-                    if (_captures.TryGetValue(path, out var record) && record.Finished)
-                    {
-                        callback = record.Success;
-                        reportedPath = record.ReportedPath;
-                    }
+                    callback = record.Success;
+                    reportedPath = record.ReportedPath;
                 }
-
-                bool complete = check.State == SnapshotFileState.Complete;
-                bool failed = check.State == SnapshotFileState.Invalid || callback == false;
-                if (complete || failed || DateTime.UtcNow >= deadline)
-                {
-                    bool known;
-                    lock (_captures)
-                        known = _captures.ContainsKey(path);
-                    return new Dictionary<string, object>
-                    {
-                        { "path", path },
-                        { "state", check.State.ToString().ToLowerInvariant() },
-                        { "finished", complete || failed },
-                        { "failed", failed },
-                        { "sizeBytes", check.Length },
-                        { "detail", check.Detail },
-                        {
-                            "callback",
-                            callback is null
-                                ? known ? "pending" : "not started in this domain (a reload since, or another caller): the file alone answers"
-                                : $"{(callback == true ? "succeeded" : "failed")} ({(string.IsNullOrEmpty(reportedPath) ? "no path reported" : reportedPath)})"
-                        },
-                    };
-                }
-                Thread.Sleep(250);
             }
+
+            var check = SnapshotFile.Check(path);
+            var complete = check.State == SnapshotFileState.Complete;
+            var failed = check.State == SnapshotFileState.Invalid || callback == false;
+            return new Dictionary<string, object>
+            {
+                { "path", path },
+                { "state", check.State.ToString().ToLowerInvariant() },
+                { "finished", complete || failed },
+                { "failed", failed },
+                { "sizeBytes", check.Length },
+                { "detail", check.Detail },
+                {
+                    "callback",
+                    callback is null
+                        ? known ? "pending" : "not started in this domain (a reload since, or another caller): the file alone answers"
+                        : $"{(callback == true ? "succeeded" : "failed")} ({(string.IsNullOrEmpty(reportedPath) ? "no path reported" : reportedPath)})"
+                },
+            };
         }
     }
 

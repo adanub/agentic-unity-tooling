@@ -34,7 +34,7 @@ in sync:
 - **`plugin/`** — Unity UPM package (`com.adanub.unity-mcp`), Editor-only (`Adanub.UnityMcp.Editor`
   asmdef). An `HttpListener` bridge (`McpBridgeServer.cs`) plus reflection-dispatched route handlers under
   `Editor/Commands/`. Depends only on `com.unity.nuget.newtonsoft-json`.
-- **`server/`** — Node MCP stdio server (`src/index.js` + `bridge.js` + `instances.js`). ESM, Node ≥18,
+- **`server/`** — Node MCP stdio server (`src/index.js` + `bridge.js` + `instances.js` + `editorRecords.js`). ESM, Node ≥18,
   single dependency `@modelcontextprotocol/sdk`. Exposes `unity_*` tools that forward to the bridge.
 
 ### Route registration (the core extension pattern)
@@ -57,8 +57,13 @@ The two sides are independent and must agree on the route string. See "Dev loop"
 
 HTTP requests arrive on background `HttpListener`/`ThreadPool` threads, but **Unity APIs are main-thread-only**.
 `McpBridgeServer.RunOnMainThread` marshals each handler onto the main thread via a queue pumped from
-`EditorApplication.update`, blocking the request thread until it completes (30s timeout). Handlers therefore
+`EditorApplication.update`, blocking the request thread until it completes (bounded at 30 s). Handlers therefore
 run on the main thread by default and may freely touch Unity APIs.
+
+**Every wait ends on the event that says the awaited work is done; a time limit only bounds work that never
+reports, and nothing sleeps, counts updates or asks again.** A route whose work must not start before its
+answer is sent, because the work can end the bridge (`compile/request`), returns an `AnswerThenRun`: the
+bridge sends the answer, then runs the work at the next editor update.
 
 On macOS a modal dialog (`EditorUtility.DisplayDialog` and the like) runs its own event loop on the main
 thread, which pumps no `EditorApplication.update` until the dialog closes, so the wait also ends as soon as
@@ -68,7 +73,7 @@ never runs; work started (the work the dialog holds, such as a menu item that op
 dialog is answered, and its result is not reported. The `dialog/list` and `dialog/press` routes run on the
 request thread and reach the main thread through a run loop source (`MacOS/MainRunLoop`), which a dialog's
 loop runs, so they answer while a dialog is open. The `ping` route runs on the request thread too and reads
-only what `EditorIdentity` holds, because the server pings to find the editor before every call: a ping
+only what `EditorIdentity` holds, because the server pings the editor before every call: a ping
 waiting for the main thread would leave every tool, the dialog tools included, unanswered while a dialog
 is open. `editor/playmode-wait`, which waits on the play-mode event on the request thread, also ends when a
 dialog opens or is open, with `dialogHoldsMainThread: true`, since the transition waits for the dialog. The
@@ -90,8 +95,11 @@ marker event after it (`MacOS/PostedEvents`). A drop that opens a dialog (Unity 
 prefab instance) opens it inside the drop, and the dialog's loop takes the marker at once. The release
 therefore counts as handled only once the marker is taken and an editor update has run after it, which a
 dialog's loop holds back. `gesture/keys` waits for each key's `KeyDown` and `KeyUp` to be handled, then
-for two editor updates before the next key: a window draws what a key changed in the tick after it, and
-a rename field drops text typed before it is drawn. A modifier key reaches no window as an event of its
+until the view with keyboard focus has drawn (`Commands/WindowDrawWait`), before the next key: a window draws
+what a key changed at its next repaint, and a rename field drops text typed before it is drawn. A handler or
+a repaint that leaves through an exception (`GUIUtility.ExitGUI` throws one) reaches none of the callbacks
+that follow it, so an event or repaint that began and did not report its end counts as ended at the next
+editor update, which runs only once the event's handling has returned. A modifier key reaches no window as an event of its
 own (the key events carry its flag), so only its marker is waited for.
 
 The gesture routes, `dialog/press` and `window/row-location` run one at a time (`Commands/OneGestureAtATime`),
@@ -115,13 +123,12 @@ once, so then the answer says it is not known. An event posted and not yet handl
 queue and acts once the editor is free, so the answer says the gesture may still take effect
 (`postedEventsMayStillAct`), and for a click the release where the button went down completes the click.
 
-The exception is `[McpRoute(..., RunOnRequestThread = true)]`: the handler runs on the request thread (for
-long-polling, e.g. `compile/status`) so the editor doesn't block on the wait. **Such handlers must NOT touch
+The exception is `[McpRoute(..., RunOnRequestThread = true)]`: the handler runs on the request thread, for a
+route that waits for the editor's work (`compile/status`), so the editor doesn't block on the wait. **Such handlers must NOT touch
 Unity APIs directly** — they call `RunOnMainThread` for each state snapshot, and must be declared on a type
 with **no static initialiser that touches Unity** (the type's static ctor runs on the request thread on first
-invocation). `CompileStatusRoute`/`ConsoleCommands` is the reference. A route that must instead WAIT on an
-editor event (`PlayModeWaitRoute`) reads state kept in a separate holder type that the event writes under a
-lock and pulses; `McpBridgeServer`'s static ctor runs that holder's static ctor explicitly, on the main thread,
+invocation). A route that waits on an editor event (`PlayModeWaitRoute`, `CompileStatusRoute`) reads state kept in a separate holder type that the event writes under a
+lock and pulses (`PlayModeTransitions`, `CompileSessionEnd`); `McpBridgeServer`'s static ctor runs that holder's static ctor explicitly, on the main thread,
 before `Start()`, because `[InitializeOnLoad]` order within one assembly is unspecified.
 
 ### Domain-reload survival
@@ -132,14 +139,19 @@ managed state mid-call. Both halves are built to ride this out, and changes must
 - **plugin**: `McpBridgeServer` is `[InitializeOnLoad]`; it `Stop()`s on `beforeAssemblyReload` and the static
   ctor restarts it on the next load. The compile *session* and captured compiler messages persist across the
   reload via `SessionState` (`ConsoleCommands.cs`).
-- **server**: `callUnity` (`instances.js`) unifies target resolution and the call in **one retry loop** —
-  every attempt re-resolves (explicit port → pinned project identity → persisted selection → discovery) and
-  then calls, with exponential backoff (~43s budget). This matters because the bridge port is dark for the
-  *entire* reload: a resolution step outside the loop fails instantly on calls that land in that window
-  (the original two-layer design's exact bug). Resolution never deletes the persisted selection on a missed
-  ping — only budget exhaustion clears it. Multi-call chains (compile request→status) pass `pinnedPath` so
-  the chain can't split across editors mid-reload. Every route must stay idempotent / harmlessly re-runnable
-  because retried calls re-execute on the bridge, except one whose `TOOLS` entry says `sentOnce: true` (a
+- **The editor's record**: each editor keeps one file in `~/.adanub-unity-mcp/editors/`, named by its project
+  path (`EditorRecord.cs`): its process, project, port and whether its bridge listens. The plugin writes
+  "not listening" before the bridge refuses its first connection, "listening" only once it accepts them, and
+  deletes the file when the editor quits.
+- **server**: `callUnity` (`instances.js`) reads the target's record and sends the call to the port it names.
+  While the record says the bridge does not listen, or when the connection fails, it waits for the records
+  folder to change (`editorRecords.js`, one watch) or for the editor's process to end, and then reads the
+  record again; so a call lands as soon as the reload has ended, on whatever port. A watch on macOS starts a
+  moment after `fs.watch` returns, so it counts as started once it has reported a file written for that
+  purpose. The tools that wait for work (compile, play mode, snapshot) send one wait, which the work's own
+  event answers and which `callUnity` sends again when a reload drops it. Multi-call chains (compile
+  request→status) pass `pinnedPath`, the project the first call reached. Every route must stay idempotent /
+  harmlessly re-runnable because a call sent again runs again on the bridge, except one whose `TOOLS` entry says `sentOnce: true` (a
   gesture, a dialog press): `callUnity` sends it again only after the connection was refused, which shows
   the bridge never received it, and answers a connection dropped mid-call (the bridge stopping for an
   assembly reload the gesture itself caused) with an error saying it may have run.
@@ -161,14 +173,14 @@ handler (`PostedEvents`). Each is removed before every assembly reload (and when
 because after the reload the pointer would name a delegate of the unloaded domain, which native code would
 then call. A new piece of interop that registers a callback with native code is torn down the same way.
 
-The `compile/request` trigger uses `AssetDatabase.Refresh()` deferred onto `EditorApplication.update`
+The `compile/request` trigger runs `AssetDatabase.Refresh()` at the editor update after its answer is sent
 (deliberately **not** `delayCall`, which an unfocused editor can defer indefinitely) so it works with the
 editor in the background.
 
 ### Multi-instance
 
 Each editor binds the **first free port in 7890–7899**, so several editors run bridges side by side. The Node
-shim discovers them (`discoverInstances` pings the range), persists a per-project selection
+shim finds them from their records ("Domain-reload survival"), persists a per-project selection
 (`unity_select_instance`), and every forwarding tool accepts an optional per-call `port` that overrides the
 selection for parallel-safe routing. A single discovered editor auto-selects. Selection state is keyed by
 `CLAUDE_PROJECT_DIR` so two consuming projects' shims never clobber each other.
@@ -227,7 +239,8 @@ What the routes are built around, each measured:
 - **`TakeSnapshot` deletes an empty directory at its path** and writes the capture in its place, so the
   start route refuses a path a directory holds.
 - **D3D12 frees a disposed GPU buffer late**: a capture in the tick of the release still holds it, under
-  the root `Rendering: D3D12GfxDevice`. A leak check captures a few frames later.
+  the root `Rendering: D3D12GfxDevice`, until the GPU is done with it. Growth under that root alone is
+  not a leak.
 - **Owners match by name, not ID**: resource and object IDs change when something is recreated (a domain
   reload recreates render textures and large buffers), so the new-resource lists are noisy across a
   reload while the by-root totals are not. Root IDs of 0 or less are unrooted and zero-size GPU resources

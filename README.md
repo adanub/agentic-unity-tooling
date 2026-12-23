@@ -26,11 +26,13 @@ Unity Editor code can't itself be an MCP stdio process, so the tool is split:
 | `plugin/` | Unity UPM package (`com.adanub.unity-mcp`). An `HttpListener` bridge + reflection-dispatched route handlers, Editor-only. Routes self-register via `[McpRoute("...")]` — adding a tool is a self-contained command class, no central switch. |
 | `server/` | Node MCP stdio server. Exposes `unity_*` tools that forward to the bridge.            |
 
-The bridge marshals calls onto Unity's main thread (routes can opt into running on the request
-thread instead — used for long-polling, e.g. `compile/status`), survives domain reloads, and binds
+The bridge marshals calls onto Unity's main thread (a route that waits for the editor's work, such
+as `compile/status`, runs on the request thread instead), survives domain reloads, and binds
 the first free port in **7890–7899** so multiple editors (e.g. game client + server) run side by
-side. The Node server retries through a domain reload's bridge outage with backoff, re-locating
-the editor by project path if the reload moved it to a different port.
+side. Each editor keeps a small file in `~/.adanub-unity-mcp/editors/` saying which project it has
+open, on which port its bridge listens and whether a domain reload has it stopped. The Node server
+finds the editors there, and a call made during a reload waits for that file to change and is sent the
+moment the bridge listens again, on whatever port.
 
 ## Install
 
@@ -85,8 +87,8 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   unpause / step; play and stop return once the transition has completed — the server waits on the
   `editor/playmode-wait` route, which blocks on the editor's `playModeStateChanged` event rather than
   polling, and rides out a domain reload; a play entry is refused at once while scripts have compile
-  errors, reported as `ended: "edit"` as soon as the editor returns to edit mode, and otherwise
-  reported unsettled after one 25 s wait when no transition started), `unity_scene_open` (refused while a loaded scene has unsaved changes it would
+  errors, and reported as `ended: "edit"` as soon as the editor returns to edit mode or when it began
+  no transition), `unity_scene_open` (refused while a loaded scene has unsaved changes it would
   discard; never saves or discards for the user) and `unity_editor_menu_item` (a menu path; an
   item that opens a modal dialog answers as soon as the dialog opens, and `unity_dialog_press`
   answers the dialog), and `unity_row_location` (macOS only: reveals a Hierarchy row or a Project
@@ -117,10 +119,10 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   every callback it hands native code is removed before each assembly reload, after which it would
   name code of the unloaded domain.
 - **Compile**: `unity_compile_request` triggers `AssetDatabase.Refresh()` so the editor picks up
-  script edits made on disk — deferred onto `EditorApplication.update` (NOT `delayCall`, which an
+  script edits made on disk — at the editor update after its answer is sent (NOT `delayCall`, which an
   unfocused editor can defer indefinitely), so it works with the editor in the background.
-  `unity_compile_status` long-polls the session until `finished` with result
-  `clean | errors | noCompile` plus the compiler messages. The session survives the clean-compile
+  `unity_compile_status` with `waitMs` answers when the compile ends, with result
+  `clean | errors | noCompile` plus the compiler messages; `unity_compile` is both in one call. The session survives the clean-compile
   domain reload via `SessionState`; on errors there is no reload and results are immediate.
 - **Memory snapshots**: `unity_memory_snapshot` captures the editor (`MemoryProfiler.TakeSnapshot`)
   into `<project>/MemoryCaptures` and waits until the file is a finished capture;
@@ -133,8 +135,8 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   tools are built around, each measured: `TakeSnapshot` captures inside the call and runs its finish
   callback before returning, and a capture started inside that callback never completes and cancels
   every later one until a domain reload; D3D12 keeps a disposed GPU buffer (under the root
-  `Rendering: D3D12GfxDevice`) until the GPU is done with it, so take the "after" capture a few frames
-  after a release; IDs change when a resource is recreated, so compare owners, not IDs, across a
+  `Rendering: D3D12GfxDevice`) until the GPU is done with it, so growth under that root alone is not a
+  leak; IDs change when a resource is recreated, so compare owners, not IDs, across a
   domain reload. A GraphicsBuffer that was never bound still shows, under `Rendering: GraphicsBuffers`;
   an editor capture records no per-allocator allocation counts. The reader and the diff
   (`plugin/Editor/Snapshot/`) are engine-free and tested headless:
@@ -244,7 +246,7 @@ label. It is in now (`unity_framedebugger_*`, reflection over the editor's inter
 
 The **test runner**, and **package registry search**. These two would need results collected
 across editor frames from async Unity APIs; the bridge's request-thread option (`RunOnRequestThread`,
-used by `compile/status` to long-poll main-thread snapshots) provides the waiting half of that, but
+used by `compile/status` to wait for the compile's end) provides the waiting half of that, but
 the cross-frame result plumbing doesn't yet exist. Memory snapshots needed none: a capture's file is
 its record, so the status route reads the file and answers across a domain reload.
 

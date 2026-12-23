@@ -19,8 +19,8 @@ namespace Adanub.UnityMcp.Editor
 
         /// <summary>
         /// When true the handler runs on the HTTP request (ThreadPool) thread instead of being
-        /// marshalled onto the Unity main thread. For long-polling handlers that would otherwise
-        /// block the editor; such handlers must not touch Unity APIs directly — use
+        /// marshalled onto the Unity main thread. For a handler that waits, which would otherwise
+        /// block the editor; such a handler must not touch Unity APIs directly — use
         /// <c>McpBridgeServer.RunOnMainThread</c> for each state snapshot. The declaring type's
         /// static initialiser also runs on the request thread on first invocation, so declare
         /// these handlers on a type with no static state (see <c>CompileStatusRoute</c>) rather
