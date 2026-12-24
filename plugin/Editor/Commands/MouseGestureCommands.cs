@@ -25,7 +25,7 @@ namespace Adanub.UnityMcp.Editor.Commands
         private const string EndArgs =
             "A point is given as screen points from the top left of the main display, the frame unity_row_location answers in; " +
             "a row as hierarchyPath, or assetPath with projectArea where unity_row_location needs it, revealed and located as " +
-            "unity_row_location does.";
+            "unity_row_location does. modifiers, a list of command, shift, option and control, names the keys held down around the gesture.";
 
         private const string StoppedGestureReleaseDescription =
             "A gesture that stops after its button went down (a step not handled in time, or a dialog opening) posts a button " +
@@ -47,7 +47,10 @@ namespace Adanub.UnityMcp.Editor.Commands
             if (!ObjectiveC.IsSupported) return new { error = NotSupported };
             var point = GestureEnd.Read(args, "", "point", takesPlacement: false);
             if (point.Refusal is not null) return new { error = point.Refusal };
-            return OneGestureAtATime.Run(() => Run("click", new[] { point }, CallBudget.From(args)));
+            var modifiers = new List<ModifierKey>();
+            var modifierRefusal = ModifierArgs.ReadOrRefusal(args["modifiers"], modifiers);
+            if (modifierRefusal is not null) return new { error = modifierRefusal };
+            return OneGestureAtATime.Run(() => Run("click", new[] { point }, modifiers, CallBudget.From(args)));
         }
 
         [McpRoute("gesture/drag",
@@ -69,10 +72,13 @@ namespace Adanub.UnityMcp.Editor.Commands
             if (start.Refusal is not null) return new { error = start.Refusal };
             var end = GestureEnd.Read(args, "to", "end", takesPlacement: true);
             if (end.Refusal is not null) return new { error = end.Refusal };
-            return OneGestureAtATime.Run(() => Run("drag", new[] { start, end }, CallBudget.From(args)));
+            var modifiers = new List<ModifierKey>();
+            var modifierRefusal = ModifierArgs.ReadOrRefusal(args["modifiers"], modifiers);
+            if (modifierRefusal is not null) return new { error = modifierRefusal };
+            return OneGestureAtATime.Run(() => Run("drag", new[] { start, end }, modifiers, CallBudget.From(args)));
         }
 
-        private static object Run(string gesture, GestureEnd[] ends, CallBudget budget)
+        private static object Run(string gesture, GestureEnd[] ends, List<ModifierKey> modifiers, CallBudget budget)
         {
             var locations = new RowLocation[ends.Length];
             for (var index = 0; index < ends.Length; index++)
@@ -87,7 +93,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 for (var index = 0; index < locations.Length; index++)
                     drawn[index] = locations[index] is null || locations[index].WaitForDraw(drawTimeoutMs);
 
-                var planned = McpBridgeServer.RunOnMainThread(() => Plan(gesture, ends, locations, drawn, drawTimeoutMs, handledEvents),
+                var planned = McpBridgeServer.RunOnMainThread(() => Plan(gesture, ends, modifiers, locations, drawn, drawTimeoutMs, handledEvents),
                     budget.RemainingMs(int.MaxValue));
                 return planned is GesturePlan plan ? Post(gesture, plan, budget) : planned;
             }
@@ -155,9 +161,18 @@ namespace Adanub.UnityMcp.Editor.Commands
                             : $"; the editor had not handled it within {ReleaseAfterStopTimeoutMs / 1000} s.";
                 }
 
+                var modifiersReleased = ReleaseModifiersLeftDown(plan, index, budgetSpentBeforeStep, out var modifierReleasesHandled);
+                modifierReleasesHandled &= !dialogOpened && !DialogEventLog.AnyDialogOpen;
+                for (var released = 0; released < modifiersReleased.Count; released++)
+                {
+                    notPosted.Remove(modifiersReleased[released]);
+                    posted.Add(modifiersReleased[released]);
+                }
+                if (modifiersReleased.Count > 0) releaseNote += $" Posted after the stop, as the keys were left down: {string.Join(", ", modifiersReleased)}.";
+
                 // A release's marker follows every event posted before it on the one queue, so a
                 // handled release shows those were handled too.
-                var postedEventsMayStillAct = buttonHeld ? !releaseHandled : outcome == HandledGuiEvents.Outcome.TimedOut && !budgetSpentBeforeStep;
+                var postedEventsMayStillAct = modifiersReleased.Count > 0 ? !modifierReleasesHandled : buttonHeld ? !releaseHandled : outcome == HandledGuiEvents.Outcome.TimedOut && !budgetSpentBeforeStep;
                 var stillQueuedNote = postedEventsMayStillAct
                     ? " Events the editor has not handled stay in its queue and are handled once it is free, so the gesture may still " +
                       "take effect: read the editor's state before sending it again."
@@ -181,13 +196,20 @@ namespace Adanub.UnityMcp.Editor.Commands
 
         private static HandledGuiEvents.Outcome PostStep(GestureStep step, GesturePlan plan, HandledGuiEvents handledEvents, int timeoutMs, ref bool inDragSession)
         {
-            var mouseEvent = ObjectiveC.MouseEvent(step.Type, plan.WindowNumber, step.WindowPoint);
+            if (step.Kind == StepKind.ModifierChange)
+                return PostedEvents.PostModifierAndWaitUntilSeen(step.Modifier, step.PressStepIndex < 0, step.Flags, timeoutMs) switch
+                {
+                    PostedEventOutcome.Handled => HandledGuiEvents.Outcome.Met,
+                    PostedEventOutcome.DialogOpened => HandledGuiEvents.Outcome.DialogOpened,
+                    _ => HandledGuiEvents.Outcome.TimedOut,
+                };
+            var postedEvent = ObjectiveC.MouseEvent(step.Type, plan.WindowNumber, step.WindowPoint, step.Flags);
             handledEvents.ForgetEventsSeenSoFar();
             switch (step.Kind)
             {
                 case StepKind.ThresholdMove:
                 {
-                    ObjectiveC.Post(mouseEvent);
+                    ObjectiveC.Post(postedEvent);
                     // A prepared drag's session can start while Unity handles the move or a
                     // little later; either way its first DragUpdated shows it running, and only
                     // a running session takes the posted release.
@@ -200,13 +222,13 @@ namespace Adanub.UnityMcp.Editor.Commands
                 case StepKind.MoveToEnd when inDragSession:
                     // A drag session takes mouse events without handing them to a window, so
                     // nothing shows this one handled; the release posted after it is taken after it.
-                    ObjectiveC.Post(mouseEvent);
+                    ObjectiveC.Post(postedEvent);
                     return HandledGuiEvents.Outcome.Met;
                 case StepKind.Release when inDragSession:
                 {
                     // A drag session leaves the marker queued until it has ended with its drop,
                     // which can open a modal dialog (Unity refusing to restructure a prefab instance).
-                    var outcome = PostedEvents.PostAndWaitUntilHandled(mouseEvent, plan.WindowNumber, timeoutMs) switch
+                    var outcome = PostedEvents.PostAndWaitUntilHandled(postedEvent, plan.WindowNumber, timeoutMs) switch
                     {
                         PostedEventOutcome.Handled => HandledGuiEvents.Outcome.Met,
                         PostedEventOutcome.DialogOpened => HandledGuiEvents.Outcome.DialogOpened,
@@ -217,7 +239,7 @@ namespace Adanub.UnityMcp.Editor.Commands
                 }
                 default:
                 {
-                    ObjectiveC.Post(mouseEvent);
+                    ObjectiveC.Post(postedEvent);
                     var handledType = step.Kind switch
                     {
                         StepKind.Press => EventType.MouseDown,
@@ -229,10 +251,28 @@ namespace Adanub.UnityMcp.Editor.Commands
             }
         }
 
+        // Every key up is posted, whatever the waits answer; together they wait at most ReleaseAfterStopTimeoutMs.
+        private static List<string> ReleaseModifiersLeftDown(GesturePlan plan, int stoppedStep, bool stoppedBeforePosting, out bool allHandled)
+        {
+            var released = new List<string>();
+            allHandled = true;
+            var elapsed = Stopwatch.StartNew();
+            var firstNotPosted = stoppedBeforePosting ? stoppedStep : stoppedStep + 1;
+            for (var index = firstNotPosted; index < plan.Steps.Count; index++)
+            {
+                var step = plan.Steps[index];
+                if (step.Kind != StepKind.ModifierChange || step.PressStepIndex < 0 || step.PressStepIndex >= firstNotPosted) continue;
+                allHandled &= PostedEvents.PostModifierAndWaitUntilSeen(step.Modifier, false, step.Flags,
+                    (int)Math.Max(0, ReleaseAfterStopTimeoutMs - elapsed.ElapsedMilliseconds)) == PostedEventOutcome.Handled;
+                released.Add(step.Name);
+            }
+            return released;
+        }
+
         private static PostedEventOutcome ReleaseWhereTheButtonWentDown(GesturePlan plan)
         {
             var elapsed = Stopwatch.StartNew();
-            var release = ObjectiveC.MouseEvent(MouseEventType.LeftMouseUp, plan.WindowNumber, plan.Steps[0].WindowPoint);
+            var release = ObjectiveC.MouseEvent(MouseEventType.LeftMouseUp, plan.WindowNumber, plan.ButtonDownPoint, plan.HeldFlags);
             var outcome = PostedEvents.PostAndWaitUntilHandled(release, plan.WindowNumber, ReleaseAfterStopTimeoutMs);
             if (outcome != PostedEventOutcome.Handled) return outcome;
             return plan.HandledEvents.WaitForAnUpdate((int)Math.Max(0, ReleaseAfterStopTimeoutMs - elapsed.ElapsedMilliseconds)) switch
@@ -259,7 +299,7 @@ namespace Adanub.UnityMcp.Editor.Commands
             return null;
         }
 
-        private static object Plan(string gesture, GestureEnd[] ends, RowLocation[] locations, bool[] drawn, int drawTimeoutMs, HandledGuiEvents handledEvents)
+        private static object Plan(string gesture, GestureEnd[] ends, List<ModifierKey> modifiers, RowLocation[] locations, bool[] drawn, int drawTimeoutMs, HandledGuiEvents handledEvents)
         {
             var screenPoints = new Vector2[ends.Length];
             var described = new List<object>(ends.Length);
@@ -293,6 +333,9 @@ namespace Adanub.UnityMcp.Editor.Commands
             if (!ObjectiveC.ApplicationIsActive)
                 return new { error = "The editor stopped being the active application while the rows were located. Bring it to the front first." };
 
+            if (modifiers.Count > 0 && !ObjectiveC.MayPostToSession)
+                return new { error = "Holding a modifier key around a mouse gesture needs macOS's Accessibility permission for the Unity editor (System Settings > Privacy & Security > Accessibility), which it does not have." };
+
             var mainDisplayHeight = ObjectiveC.MainDisplayHeight;
             var start = screenPoints[0];
             var windowNumber = ObjectiveC.WindowNumberAt(AppKitScreenPoint(start, mainDisplayHeight));
@@ -306,21 +349,33 @@ namespace Adanub.UnityMcp.Editor.Commands
                 return new NSPoint { X = appKit.X - frame.X, Y = appKit.Y - frame.Y };
             }
 
-            var plan = new GesturePlan { WindowNumber = windowNumber, Ends = described, HandledEvents = handledEvents };
+            var plan = new GesturePlan { WindowNumber = windowNumber, Ends = described, HandledEvents = handledEvents, ButtonDownPoint = InWindow(start) };
+            for (var index = 0; index < modifiers.Count; index++)
+            {
+                plan.HeldFlags |= ModifierFlags.Of(modifiers[index]);
+                plan.Steps.Add(new GestureStep($"{modifiers[index]} key going down", modifiers[index], plan.HeldFlags, -1));
+            }
+            var held = plan.HeldFlags;
             if (gesture == "click")
             {
-                plan.Steps.Add(new GestureStep(ButtonPress, StepKind.Press, MouseEventType.LeftMouseDown, InWindow(start)));
-                plan.Steps.Add(new GestureStep(ButtonRelease, StepKind.Release, MouseEventType.LeftMouseUp, InWindow(start)));
+                plan.Steps.Add(new GestureStep(ButtonPress, StepKind.Press, MouseEventType.LeftMouseDown, InWindow(start), held));
+                plan.Steps.Add(new GestureStep(ButtonRelease, StepKind.Release, MouseEventType.LeftMouseUp, InWindow(start), held));
             }
             else
             {
                 var finish = screenPoints[1];
                 if (finish == start) return new { error = "The drag's start and end are the same point.", ends = described };
                 var pastDragThreshold = start + (finish - start).normalized * DragStartDistance;
-                plan.Steps.Add(new GestureStep(ButtonPress, StepKind.Press, MouseEventType.LeftMouseDown, InWindow(start)));
-                plan.Steps.Add(new GestureStep("move past the drag threshold", StepKind.ThresholdMove, MouseEventType.LeftMouseDragged, InWindow(pastDragThreshold)));
-                plan.Steps.Add(new GestureStep("move to the end", StepKind.MoveToEnd, MouseEventType.LeftMouseDragged, InWindow(finish)));
-                plan.Steps.Add(new GestureStep(ButtonRelease, StepKind.Release, MouseEventType.LeftMouseUp, InWindow(finish)));
+                plan.Steps.Add(new GestureStep(ButtonPress, StepKind.Press, MouseEventType.LeftMouseDown, InWindow(start), held));
+                plan.Steps.Add(new GestureStep("move past the drag threshold", StepKind.ThresholdMove, MouseEventType.LeftMouseDragged, InWindow(pastDragThreshold), held));
+                plan.Steps.Add(new GestureStep("move to the end", StepKind.MoveToEnd, MouseEventType.LeftMouseDragged, InWindow(finish), held));
+                plan.Steps.Add(new GestureStep(ButtonRelease, StepKind.Release, MouseEventType.LeftMouseUp, InWindow(finish), held));
+            }
+            var flagsLeft = held;
+            for (var index = modifiers.Count - 1; index >= 0; index--)
+            {
+                flagsLeft &= ~ModifierFlags.Of(modifiers[index]);
+                plan.Steps.Add(new GestureStep($"{modifiers[index]} key going up", modifiers[index], flagsLeft, index));
             }
             var hookRefusal = handledEvents.HookOrRefusal();
             return hookRefusal is null ? plan : new { error = hookRefusal };
@@ -354,11 +409,14 @@ namespace Adanub.UnityMcp.Editor.Commands
             public long WindowNumber;
             public List<object> Ends;
             public HandledGuiEvents HandledEvents;
+            public NSPoint ButtonDownPoint;
+            public ulong HeldFlags;
             public readonly List<GestureStep> Steps = new();
         }
 
         private enum StepKind
         {
+            ModifierChange,
             Press,
             ThresholdMove,
             MoveToEnd,
@@ -371,9 +429,22 @@ namespace Adanub.UnityMcp.Editor.Commands
             public readonly StepKind Kind;
             public readonly MouseEventType Type;
             public readonly NSPoint WindowPoint;
+            public readonly ulong Flags;
+            public readonly ModifierKey Modifier;
+            public readonly int PressStepIndex;
 
-            public GestureStep(string name, StepKind kind, MouseEventType type, NSPoint windowPoint)
+            /// <summary>A modifier key going up, whose going down is the step at <paramref name="pressStepIndex"/>, or going down, with -1 there.</summary>
+            public GestureStep(string name, ModifierKey modifier, ulong flagsAfter, int pressStepIndex) : this(name, StepKind.ModifierChange, default, default, flagsAfter)
             {
+                Modifier = modifier;
+                PressStepIndex = pressStepIndex;
+            }
+
+            public GestureStep(string name, StepKind kind, MouseEventType type, NSPoint windowPoint, ulong flags)
+            {
+                Flags = flags;
+                Modifier = default;
+                PressStepIndex = -1;
                 Name = name;
                 Kind = kind;
                 Type = type;

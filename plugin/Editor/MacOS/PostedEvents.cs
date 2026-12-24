@@ -29,14 +29,15 @@ namespace Adanub.UnityMcp.Editor.MacOS
     internal static class PostedEvents
     {
         private const short MarkerSubtype = 0x4D43;
-        private const ulong ApplicationDefinedEventMask = 1UL << (int)ObjectiveC.ApplicationDefinedEventType;
+        private const ulong MonitoredEventsMask = 1UL << (int)ObjectiveC.ApplicationDefinedEventType | 1UL << (int)ObjectiveC.FlagsChangedType;
         private const string HandlerBlockSessionKey = "Adanub.UnityMcp.PostedEvents.HandlerBlock";
         private const int BlockIsGlobal = 1 << 28;
         private const int BlockSize = 32;
 
         private delegate IntPtr MonitorHandler(IntPtr block, IntPtr nsEvent);
 
-        private static readonly MonitorHandler Handler = OnApplicationDefinedEvent;
+        private static readonly MonitorHandler Handler = OnMonitoredEvent;
+        private static (ulong Flag, bool Down, ManualResetEventSlim Seen) s_modifierWaiter;
         private static readonly object Gate = new();
         private static readonly Dictionary<long, ManualResetEventSlim> s_markerWaiters = new();
         private static IntPtr s_monitor;
@@ -45,7 +46,7 @@ namespace Adanub.UnityMcp.Editor.MacOS
         static PostedEvents()
         {
             if (!ObjectiveC.IsSupported) return;
-            s_monitor = ObjectiveC.AddLocalMonitor(ApplicationDefinedEventMask, HandlerBlock());
+            s_monitor = ObjectiveC.AddLocalMonitor(MonitoredEventsMask,HandlerBlock());
             AssemblyReloadEvents.beforeAssemblyReload += RemoveMonitor;
             EditorApplication.quitting += RemoveMonitor;
         }
@@ -84,13 +85,51 @@ namespace Adanub.UnityMcp.Editor.MacOS
             }
         }
 
+        /// <summary>
+        /// Presses or releases a modifier key for the login session and waits until AppKit hands the
+        /// editor the change, by when the session's keyboard state holds it, or until a modal dialog
+        /// opens. <paramref name="timeoutMs"/> bounds an editor that stopped being the active
+        /// application, which receives no key. Call from a request thread only: it blocks.
+        /// </summary>
+        public static PostedEventOutcome PostModifierAndWaitUntilSeen(ModifierKey key, bool down, ulong flagsAfter, int timeoutMs)
+        {
+            var seen = new ManualResetEventSlim(false);
+            var dialogOpened = new ManualResetEventSlim(false);
+            Action wakeOnDialogOpened = dialogOpened.Set;
+            lock (Gate) s_modifierWaiter = (ModifierFlags.Of(key), down, seen);
+            DialogEventLog.DialogOpened += wakeOnDialogOpened;
+            try
+            {
+                ObjectiveC.PostModifierKeyToSession((ushort)key, down, flagsAfter);
+                return WaitHandle.WaitAny(new[] { seen.WaitHandle, dialogOpened.WaitHandle }, timeoutMs) switch
+                {
+                    0 => PostedEventOutcome.Handled,
+                    1 => PostedEventOutcome.DialogOpened,
+                    _ => PostedEventOutcome.TimedOut,
+                };
+            }
+            finally
+            {
+                DialogEventLog.DialogOpened -= wakeOnDialogOpened;
+                lock (Gate) s_modifierWaiter = default;
+            }
+        }
+
         // The handler catches everything: AppKit's native frames are below it, and Mono leaves a
         // managed exception unwinding through native frames undefined. A marker is dropped, so
         // nothing in the editor sees it; every other event goes on.
-        private static IntPtr OnApplicationDefinedEvent(IntPtr block, IntPtr nsEvent)
+        private static IntPtr OnMonitoredEvent(IntPtr block, IntPtr nsEvent)
         {
             try
             {
+                if ((ulong)ObjectiveC.Long(nsEvent, "type") == ObjectiveC.FlagsChangedType)
+                {
+                    var flags = (ulong)ObjectiveC.Long(nsEvent, "modifierFlags");
+                    lock (Gate)
+                        if (s_modifierWaiter.Seen is not null && (flags & s_modifierWaiter.Flag) != 0 == s_modifierWaiter.Down)
+                            s_modifierWaiter.Seen.Set();
+                    return nsEvent;
+                }
                 // NSEventSubtype is a short, and the register's upper bits are not defined.
                 if ((short)ObjectiveC.Long(nsEvent, "subtype") != MarkerSubtype) return nsEvent;
                 var marker = ObjectiveC.Long(nsEvent, "data1");

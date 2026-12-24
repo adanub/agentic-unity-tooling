@@ -280,23 +280,8 @@ namespace Adanub.UnityMcp.Editor.Commands
             }
 
             var modifiers = new List<ModifierKey>();
-            if (entry["modifiers"] is JArray modifierNames)
-            {
-                for (var index = 0; index < modifierNames.Count; index++)
-                {
-                    var modifier = modifierNames[index].Value<string>()?.ToLowerInvariant() switch
-                    {
-                        "command" => ModifierKey.Command,
-                        "shift" => ModifierKey.Shift,
-                        "option" => ModifierKey.Option,
-                        "control" => ModifierKey.Control,
-                        _ => (ModifierKey?)null,
-                    };
-                    if (modifier == null) return $"modifier '{modifierNames[index]}' is not command, shift, option or control.";
-                    if (!modifiers.Contains(modifier.Value)) modifiers.Add(modifier.Value);
-                }
-            }
-            else if (entry["modifiers"] is not null) return "'modifiers' is a list.";
+            var modifierRefusal = ModifierArgs.ReadOrRefusal(entry["modifiers"], modifiers);
+            if (modifierRefusal is not null) return modifierRefusal;
 
             ushort keyCode;
             string characters;

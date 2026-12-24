@@ -13,7 +13,7 @@ profiler record on/off, frame debugger on/off, window show/close, play mode, sce
 a memory snapshot capture (a file written into the project's `MemoryCaptures` folder), and, on macOS
 only, real GUI gestures: pressing a modal dialog's button, and clicks, drags and key presses in the
 editor's windows, each posted as an event into Unity's own queue so the window does all a person's
-gesture does. Each is marked mutating; no route edits a scene or an asset itself, and a gesture
+gesture does (the modifier keys held around a click or drag are the one exception, below). Each is marked mutating; no route edits a scene or an asset itself, and a gesture
 changes one only as the same gesture by a person would.
 
 **Keep this repo 100% generic.** It is vendored into private projects but is meant to be reused and
@@ -99,8 +99,15 @@ until the view with keyboard focus has drawn (`Commands/WindowDrawWait`), before
 what a key changed at its next repaint, and a rename field drops text typed before it is drawn. A handler or
 a repaint that leaves through an exception (`GUIUtility.ExitGUI` throws one) reaches none of the callbacks
 that follow it, so an event or repaint that began and did not report its end counts as ended at the next
-editor update, which runs only once the event's handling has returned. A modifier key reaches no window as an event of its
+editor update, which runs only once the event's handling has returned. In `gesture/keys` a modifier key reaches no window as an event of its
 own (the key events carry its flag), so only its marker is waited for.
+
+**The modifier keys held around a click or drag are pressed for the whole login session**
+(`ObjectiveC.PostModifierKeyToSession`), never posted into Unity's queue: Unity takes a mouse event's
+modifiers from the session's keyboard state and ignores the flags the event carries. This needs macOS's
+Accessibility permission for the editor, without which the route refuses the call before the button goes
+down. While they are held they reach whatever the person types too, so they are released as soon as the
+gesture ends or stops.
 
 The gesture routes, `dialog/press` and `window/row-location` run one at a time (`Commands/OneGestureAtATime`),
 and refuse a call while another runs: posted events of two gestures would interleave in the editor's one

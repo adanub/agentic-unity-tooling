@@ -104,7 +104,10 @@ Then restart the MCP client and focus the Unity editor so it compiles the packag
   `unity_drag` and `unity_key_press` click, drag and press keys in the editor's windows, aimed at a
   screen point or at a Hierarchy row or Project window item that `unity_row_location` reveals and
   locates; text is typed with the keys of the current keyboard layout, and a character no single key
-  types there is refused. Every click, drag and key press is posted as an event into Unity's own event
+  types there is refused. `modifiers` holds modifier keys down around a click or a drag: these are
+  pressed for the whole login session, because Unity reads a mouse event's modifiers from the
+  keyboard's state, so they need macOS's Accessibility permission for the Unity editor. Every other
+  event is posted into Unity's own event
   queue from inside its process (`[NSApp postEvent:atStart:]`), so the window does all a person's
   gesture does (a drag reparents in the Hierarchy, moves an asset into a folder, makes a prefab of a
   dropped object) and the person's pointer never moves; each tool answers once the editor has

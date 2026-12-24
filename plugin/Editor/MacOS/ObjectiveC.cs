@@ -100,11 +100,11 @@ namespace Adanub.UnityMcp.Editor.MacOS
         /// </summary>
         public static void Post(IntPtr nsEvent) => SendVoid(Application, sel_registerName("postEvent:atStart:"), nsEvent, false);
 
-        /// <summary><paramref name="windowPoint"/> is in the window's own coordinates, origin bottom left.</summary>
-        public static IntPtr MouseEvent(MouseEventType type, long windowNumber, NSPoint windowPoint) =>
+        /// <summary><paramref name="windowPoint"/> is in the window's own coordinates, origin bottom left; <paramref name="flags"/> are the modifier keys held (<see cref="ModifierFlags"/>).</summary>
+        public static IntPtr MouseEvent(MouseEventType type, long windowNumber, NSPoint windowPoint, ulong flags = 0) =>
             SendMouseEvent(Class("NSEvent"),
                 sel_registerName("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-                (ulong)type, windowPoint, 0, Uptime, windowNumber, IntPtr.Zero, 0, 1, type == MouseEventType.LeftMouseUp ? 0f : 1f);
+                (ulong)type, windowPoint, flags, Uptime, windowNumber, IntPtr.Zero, 0, 1, type == MouseEventType.LeftMouseUp ? 0f : 1f);
 
         public static void PostMouseEvent(MouseEventType type, long windowNumber, NSPoint windowPoint) => Post(MouseEvent(type, windowNumber, windowPoint));
 
@@ -130,6 +130,35 @@ namespace Adanub.UnityMcp.Editor.MacOS
         /// <summary>A modifier key going down or up: AppKit's flags-changed event, carrying the modifier flags held after it.</summary>
         public static IntPtr ModifierKeyEvent(ushort keyCode, ulong flagsAfter) =>
             WrappedKeyboardEvent(keyCode, true, flagsAfter, null, flagsChanged: true);
+
+        [DllImport(CoreGraphics)] private static extern void CGEventPost(uint tap, IntPtr sessionEvent);
+        [DllImport(CoreGraphics)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool CGPreflightPostEventAccess();
+        private const uint HidEventTap = 0;
+
+        /// <summary>Whether macOS lets the editor post events to the login session (its Accessibility permission); asks the person nothing.</summary>
+        public static bool MayPostToSession => CGPreflightPostEventAccess();
+
+        /// <summary>
+        /// Presses or releases a modifier key for the whole login session, as a person's keyboard
+        /// does. Unity gives a mouse event the modifiers the session's keyboard state holds, never the
+        /// ones the event carries, so a key posted into the application's own queue changes none.
+        /// </summary>
+        public static void PostModifierKeyToSession(ushort keyCode, bool down, ulong flagsAfter)
+        {
+            var keyboardEvent = CGEventCreateKeyboardEvent(IntPtr.Zero, keyCode, down);
+            try
+            {
+                CGEventSetType(keyboardEvent, FlagsChangedEventType);
+                CGEventSetFlags(keyboardEvent, flagsAfter);
+                CGEventPost(HidEventTap, keyboardEvent);
+            }
+            finally
+            {
+                CFRelease(keyboardEvent);
+            }
+        }
+
+        public const ulong FlagsChangedType = FlagsChangedEventType;
 
         private static IntPtr WrappedKeyboardEvent(ushort keyCode, bool down, ulong flags, string characters, bool flagsChanged)
         {
@@ -192,7 +221,7 @@ namespace Adanub.UnityMcp.Editor.MacOS
         public static double MainDisplayHeight => Rect(At(Pointer(Class("NSScreen"), "screens"), 0), "frame").Height;
     }
 
-    /// <summary>The modifier keys a key press can be made with, each valued at its virtual key code; <see cref="ModifierFlags.Of"/> gives its flag in an event.</summary>
+    /// <summary>The modifier keys a key press, click or drag can be made with, each valued at its virtual key code; <see cref="ModifierFlags.Of"/> gives its flag in an event.</summary>
     internal enum ModifierKey : ushort
     {
         Command = 55,

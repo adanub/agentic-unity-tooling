@@ -443,6 +443,11 @@ const TOOLS = [
           enum: ["folderTree", "assetPane"],
           description: "With assetPath, for a folder in the Project window's two-column layout, which is in both: its folder tree row or its asset pane item.",
         },
+        modifiers: {
+          type: "array",
+          items: { type: "string", enum: ["command", "shift", "option", "control"] },
+          description: "The modifier keys held down around the gesture, pressed for the whole login session, which needs macOS's Accessibility permission for the editor.",
+        },
       },
     },
     route: "gesture/click",
@@ -483,6 +488,11 @@ const TOOLS = [
           description:
             "For a row end: 'onto' (default) aims at its centre; 'above' and 'below' aim 2 points inside its top or bottom " +
             "edge, within the 4-point band in which Unity's tree views drop between rows. An asset pane item takes 'onto' only.",
+        },
+        modifiers: {
+          type: "array",
+          items: { type: "string", enum: ["command", "shift", "option", "control"] },
+          description: "The modifier keys held down around the gesture, pressed for the whole login session, which needs macOS's Accessibility permission for the editor.",
         },
       },
     },
